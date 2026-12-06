@@ -2,6 +2,8 @@
 
 Thanks for helping. Bug reports, fixes, docs and new features are all welcome.
 
+Everyone taking part agrees to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Before you start
 
 - **Bugs:** open an issue with what you ran, what happened and what you expected. Include `dev-session doctor` output and your OS.

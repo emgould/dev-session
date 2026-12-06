@@ -4,9 +4,22 @@
 
 ## Reporting a vulnerability
 
-Please report it privately: on GitHub, open the **Security** tab of this repository and choose **Report a vulnerability**. Don't open a public issue for it.
+Please report it privately through GitHub's private vulnerability reporting:
 
-Include what you found, how to reproduce it, and what an attacker could do with it. You'll get a reply within a week. Once a fix is released, you'll be credited in the release notes unless you'd rather not be.
+**https://github.com/emgould/dev-session/security/advisories/new**
+
+(or open the **Security** tab of this repository and choose **Report a vulnerability**). Don't open a public issue, discussion or pull request for it.
+
+Include what you found, how to reproduce it, and what an attacker could do with it.
+
+## What happens next
+
+1. **Within 7 days** you'll get a reply confirming the report and whether it's accepted as a vulnerability.
+2. We work on a fix in a private security advisory and keep you updated. You're welcome to help test it.
+3. **Within 90 days** of the report, a fix is released and the advisory is published, with a CVE where it applies. If a fix needs longer, we agree on a new date with you.
+4. You're credited in the advisory and the release notes unless you'd rather not be.
+
+Please keep the details private until the advisory is published (coordinated disclosure).
 
 ## Supported versions
 

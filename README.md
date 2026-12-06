@@ -6,6 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/emgould/dev-session/badge)](https://scorecard.dev/viewer/?uri=github.com/emgould/dev-session)
 [![CodeQL](https://github.com/emgould/dev-session/actions/workflows/codeql.yml/badge.svg)](https://github.com/emgould/dev-session/actions/workflows/codeql.yml)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17567/badge)](https://www.bestpractices.dev/projects/17567)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-blue.svg)
 
 `dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.

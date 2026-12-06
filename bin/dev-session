@@ -104,7 +104,7 @@ def root_folder(ask=False):
         raise SystemExit('No project folder set on %s. Run: dev-session --set-root DIR' % os.uname().nodename)
     while True:
         try: answer = input('Project folder for this machine (full path): ').strip()
-        except (EOFError, KeyboardInterrupt): print(); raise SystemExit('Cancelled; nothing was started.')
+        except (EOFError, KeyboardInterrupt): print(); raise SystemExit('Cancelled; nothing was started.') from None
         root = existing_folder(answer)
         if root: return save_root(root)
         print('Not an existing folder: %s' % (answer or '(empty)'))
@@ -157,7 +157,7 @@ def fresh_record(agent, cwd):
     return dict(agent=agent, cwd=str(cwd), conversation_id=str(uuid.uuid4()) if agent != 'shell' else None,
                 started_at=time.time(), enabled=True)
 
-def new_record(n, a):
+def new_record(a):
     if a.cwd:
         cwd = pathlib.Path(a.cwd).expanduser()
     elif folder_needs_root(a):
@@ -194,7 +194,7 @@ def open_worktree(src, a):
                            capture_output=True, text=True)
         if r.returncode: raise SystemExit('Could not create worktree %s: %s' % (path, r.stderr.strip()))
     else:
-        common = lambda d: git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=d)
+        def common(d): return git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=d)
         if common(path) is None or common(path) != common(top):
             raise SystemExit('%s exists and is not a worktree of %s' % (path, top))
     open_session(w, a, fresh_record(agent, path))
@@ -215,7 +215,7 @@ def open_session(n, a, fresh=None):
             v['enabled'] = True; save(n, v)
         return
     if v is None:
-        v = fresh or new_record(n, a)
+        v = fresh or new_record(a)
     argv = agent_argv(n, v); check_executable(argv)
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
     run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))

@@ -31,6 +31,8 @@ You need Python 3.8+, tmux 3.3+ and Git.
 python3 -m unittest discover -s tests -v
 ```
 
+CI also runs the [Ruff](https://docs.astral.sh/ruff/) linter with the settings in `ruff.toml`; run it yourself with `ruff check .`. A change can't be merged with Ruff warnings.
+
 The tests use a throwaway home folder and tmux socket, so they never touch your real sessions. `ssh`, the agents and the init system are replaced by stubs, and "other machines" are folders on your own disk. CI runs the same tests on macOS and Linux.
 
 ## Rules for changes

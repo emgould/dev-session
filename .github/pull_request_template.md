@@ -7,6 +7,7 @@
 <!-- Commands you ran and what you saw. Name the OS. -->
 
 - [ ] `python3 -m unittest discover -s tests` passes
+- [ ] `ruff check .` is clean
 - [ ] New behaviour has tests (a bug fix has a test that failed before)
 
 ## Checklist

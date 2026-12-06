@@ -21,3 +21,15 @@ jobs:
           tmux -L smoke kill-server
       - name: Integration tests (isolated HOME and tmux socket)
         run: python3 -m unittest discover -s tests -v
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Ruff (pinned by hash)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --require-hashes -r .github/lint/requirements.txt
+      - name: Ruff
+        run: '"$RUNNER_TEMP/lint/bin/ruff" check --output-format=github .'

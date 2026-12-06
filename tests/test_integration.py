@@ -503,7 +503,7 @@ class MachinePicker(MachineHelpers):
 
     def test_new_claude_session_defaults_to_this_machine(self):
         self.machines(box='user@box')
-        p, master, screen = self.start_tty('new1', '--claude')
+        _p, master, screen = self.start_tty('new1', '--claude')
         wait_for(lambda: 'on which machine' in screen(), what='picker')
         self.assertIn('box', screen())
         self.key(master, self.ENTER)
@@ -512,7 +512,7 @@ class MachinePicker(MachineHelpers):
 
     def test_arrow_selects_other_machine_and_skips_unreachable(self):
         self.machines(gone='unreachable', box='user@box')
-        p, master, screen = self.start_tty('new2', '--claude')
+        _p, master, screen = self.start_tty('new2', '--claude')
         wait_for(lambda: 'on which machine' in screen() and 'unreachable' in screen(), what='picker')
         self.key(master, self.DOWN)                       # one step down skips "gone"
         wait_for(lambda: '> box' in screen(), what='highlight on box')
@@ -523,7 +523,7 @@ class MachinePicker(MachineHelpers):
 
     def test_new_grok_session_also_asks(self):
         self.machines(box='user@box')
-        p, master, screen = self.start_tty('g1', '--grok')
+        _p, master, screen = self.start_tty('g1', '--grok')
         wait_for(lambda: 'on which machine' in screen(), what='picker')
         self.key(master, self.DOWN)
         wait_for(lambda: '> box' in screen(), what='highlight on box')
@@ -547,7 +547,7 @@ class MachinePicker(MachineHelpers):
     def test_existing_remote_session_opens_there_without_picker(self):
         self.machines(box='user@box')
         self.ds('there', '--detach', '--machine', 'box')
-        p, master, screen = self.start_tty('there')
+        _p, _master, screen = self.start_tty('there')
         wait_for(lambda: any('there --machine local' in ' '.join(c) for c in self.log('ssh')), what='forward to box')
         self.assertNotIn('on which machine', screen())
         self.assertNotIn('there', self.sessions())
@@ -555,7 +555,7 @@ class MachinePicker(MachineHelpers):
 
     def test_new_shell_session_also_asks(self):
         self.machines(box='user@box')
-        p, master, screen = self.start_tty('plain')
+        _p, master, screen = self.start_tty('plain')
         wait_for(lambda: 'on which machine' in screen(), what='picker')
         self.key(master, self.ENTER)
         wait_for(lambda: 'plain' in self.sessions(), what='local session')
@@ -563,7 +563,7 @@ class MachinePicker(MachineHelpers):
 
     def test_detach_in_a_terminal_skips_picker(self):
         self.machines(box='user@box')
-        p, master, screen = self.start_tty('quiet', '--claude', '--detach')
+        p, _master, screen = self.start_tty('quiet', '--claude', '--detach')
         self.assertEqual(p.wait(timeout=20), 0)
         self.assertIn('quiet', self.sessions())
         self.assertNotIn('on which machine', screen())
@@ -594,7 +594,7 @@ class AgentPathAndProjectRoot(MachineHelpers):
     def test_first_use_asks_for_project_folder_in_terminal(self):
         (self.home / '.config/tmux-session-manager/dev_root').unlink()
         code = self.tmp / 'code'; code.mkdir()
-        p, master, screen = self.start_tty('first')
+        _p, master, screen = self.start_tty('first')
         wait_for(lambda: 'Project folder for this machine' in screen(), what='prompt')
         self.key(master, str(self.tmp / 'nope') + '\r')
         wait_for(lambda: 'Not an existing folder' in screen(), what='retry message')
@@ -690,7 +690,7 @@ class InstallUpgrade(Env):
         self.assertEqual(self.sh('git', 'rev-parse', 'HEAD', cwd=work), before)
 
     def test_upgrade_all_pushes_to_machines(self):
-        origin, work, exe = self.install()
+        origin, _work, exe = self.install()
         self.ds('machine', 'add', 'box', 'user@box', exe=exe)
         self.push_change(origin, 'v3\n')
         self.ds('upgrade', '--machine', 'all', exe=exe)
@@ -714,7 +714,7 @@ class TmuxConfig(Env):
     def test_config_loads_and_bindings_go_through_dev_session(self):
         r = self.tmux('-f', str(ROOT / 'config/tmux.conf'), 'new-session', '-d', '-s', 'cfg')
         self.assertEqual(r.returncode, 0, r.stderr)
-        keys = {l.split()[3]: l for l in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(l.split()) > 3}
+        keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         self.assertIn('dev-session stop', keys['X'])
         self.assertIn('dev-session %1 --detach', keys['n'])
         self.assertIn('dev-session stop', keys['h'])

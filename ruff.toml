@@ -1,0 +1,11 @@
+# Ruff (https://docs.astral.sh/ruff/) checks the Python in CI: `ruff check`.
+target-version = "py38"
+extend-include = ["bin/dev-session"]
+
+[lint]
+# pycodestyle errors and warnings, Pyflakes, bugbear (likely bugs),
+# Pylint errors, unused arguments, and Ruff's own bug checks.
+select = ["E", "W", "F", "B", "PLE", "ARG", "RUF"]
+# The code is deliberately compact: short `if x: return` lines, `a; b` on one
+# line, several imports per line, and long lines. These rules only flag that style.
+ignore = ["E501", "E701", "E702", "E401"]

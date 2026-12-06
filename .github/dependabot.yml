@@ -1,7 +1,12 @@
-# dev-session has no package dependencies; this keeps the pinned GitHub Actions current.
+# dev-session has no package dependencies. This keeps the pinned GitHub Actions
+# and the CI-only Ruff linter current.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /.github/lint
     schedule:
       interval: weekly

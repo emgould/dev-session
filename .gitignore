@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+machines.json
+local.tmux.conf

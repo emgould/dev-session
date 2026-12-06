@@ -1,0 +1,23 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash -n setup.sh
+      - run: python3 -m py_compile bin/dev-session platform/restore_hook.py tests/test_integration.py
+      - run: |
+          if [ "$(uname)" = Darwin ]; then brew install tmux; else sudo apt-get update && sudo apt-get install -y tmux; fi
+          tmux -L smoke -f config/tmux.conf new-session -d -s smoke
+          tmux -L smoke list-sessions
+          tmux -L smoke kill-server
+      - name: Integration tests (isolated HOME and tmux socket)
+        run: python3 -m unittest discover -s tests -v

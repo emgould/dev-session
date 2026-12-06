@@ -1,0 +1,233 @@
+# dev-session
+
+**Coding agents and shells that keep running, on every machine you own.**
+
+[![Checks](https://github.com/emgould/dev-session/actions/workflows/check.yml/badge.svg)](https://github.com/emgould/dev-session/actions/workflows/check.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/emgould/dev-session/badge)](https://scorecard.dev/viewer/?uri=github.com/emgould/dev-session)
+[![CodeQL](https://github.com/emgould/dev-session/actions/workflows/codeql.yml/badge.svg)](https://github.com/emgould/dev-session/actions/workflows/codeql.yml)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-blue.svg)
+
+`dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
+
+```bash
+dev-session api --claude --folder api        # Claude working in ~/dev/api
+dev-session api --wt web-test                 # a second Claude in a git worktree of it
+dev-session list                              # everything, on every machine
+```
+
+---
+
+## Set it up by asking your AI agent
+
+Paste this into Claude Code or Cursor:
+
+> Set up dev-session for me by following https://raw.githubusercontent.com/emgould/dev-session/main/AGENTS.md
+
+The agent installs everything, asks which other machines to add, and only hands you a command when it needs your password. Prefer to do it yourself? See [Install by hand](#install-by-hand).
+
+---
+
+## Why use it
+
+- **Agents keep working when you walk away.** Close the lid, lose Wi‑Fi or quit the terminal. The agent keeps running, and you reconnect to exactly where it is.
+- **Reboots don't lose your place.** Your sessions come back as tabs in their folders. Agents restart only when you ask, and they continue the same conversation.
+- **One setup on every machine.** Laptop, desktop, home server: the same commands, the same keys, the same look. Add a machine with one command and update them all with another.
+- **One list for everything.** `dev-session list` shows every session on every machine and whether it is running.
+- **Agents don't trip over each other.** `--wt` gives another agent its own Git worktree and branch of the same project.
+- **Nothing to run in the background.** No server, no account, no cloud service. Just tmux, SSH and a single Python script.
+
+## How it works
+
+```
+ your laptop                                  other machines (over SSH)
+┌───────────────────────────────┐            ┌───────────────────────────────┐
+│ dev-session                   │── ssh ───▶ │ dev-session                   │
+│                               │            │                               │
+│ tmux                          │            │ tmux                          │
+│  ├─ api     claude  running   │            │  ├─ etl     claude  running   │
+│  ├─ docs    grok    running   │            │  └─ logs    shell   running   │
+│  └─ scratch shell   running   │            │                               │
+│                               │            │                               │
+│ ~/.local/share/dev-session    │            │ ~/.local/share/dev-session    │
+│   one record per session      │            │                               │
+└───────────────────────────────┘            └───────────────────────────────┘
+```
+
+- **tmux** keeps the processes alive. Your terminal is only a window onto them.
+- **dev-session** names the sessions, starts agents with a known conversation ID, records each session, and brings it back after a reboot.
+- **SSH** connects your machines. Your laptop's copy of this repository is the source that every machine installs from.
+
+## Requirements
+
+| Dependency | Why | How you get it |
+| --- | --- | --- |
+| **tmux 3.3+** | Keeps sessions alive | Installed by `setup.sh` (Homebrew on macOS, apt on Debian/Ubuntu) |
+| **Python 3.8+** | Runs `dev-session` | Installed by `setup.sh` if missing |
+| **Git** | Fetches and updates this repo; creates worktrees for `--wt` | Usually preinstalled |
+| **OpenSSH** | Reaches your other machines | Preinstalled on macOS and Linux |
+| **Claude Code** and/or **Grok** *(optional)* | The agents you run | Install and sign in yourself, on each machine where you want them |
+| **Homebrew** *(macOS, only if tmux is missing)* | Installs tmux | [brew.sh](https://brew.sh) |
+
+Supported: macOS, and Linux with systemd. Other Linux distributions work if you install tmux and Python yourself.
+
+## Install by hand
+
+```bash
+git clone https://github.com/emgould/dev-session.git ~/.local/share/tmux-session-manager/repo
+bash ~/.local/share/tmux-session-manager/repo/setup.sh
+export PATH="$HOME/.local/bin:$PATH"     # add this line to ~/.zshrc or ~/.bashrc
+dev-session doctor
+```
+
+Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clone: upgrades and new machines are installed from it.
+
+`setup.sh` installs the `dev-session` command and the shared tmux configuration. It adds one line to your `~/.tmux.conf`, after backing the file up, and installs a login/boot hook that brings your sessions back. It never stops anything that is running, and it is safe to run again.
+
+## Everyday use
+
+| Command | What it does |
+| --- | --- |
+| `dev-session` | Pick a session and attach |
+| `dev-session NAME` | Start a shell session, attach to it, or bring it back |
+| `dev-session NAME --claude` / `--grok` | The same, running Claude Code or Grok |
+| `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path |
+| `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
+| `dev-session --set-root DIR` | Change the machine's project folder |
+| `dev-session list` | Every session on every machine: running, waiting or offline |
+| `dev-session stop NAME` | Close a session for good |
+| `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
+| `dev-session machine list` | Registered machines and whether each is reachable |
+| `dev-session upgrade [--machine all]` | Update this machine, and optionally all the others |
+| `dev-session doctor` | Check what's installed |
+
+Add `--machine NAME` to run any session command on another machine:
+
+```bash
+dev-session etl --claude --folder pipeline --machine homeserver
+```
+
+Without `--machine`, `dev-session NAME` finds the session on whichever machine runs it and opens it there. A new session asks where to start it, whatever runs in it: this machine is highlighted, use the arrow keys to pick another and Enter to start (Esc cancels). With `--detach`, or when there is no terminal (scripts, agents), nothing is asked and the session stays on this machine.
+
+Session names use letters, digits, `_` and `-`.
+
+### Keyboard
+
+Press **Option+B** (or Ctrl+B), release it, then press:
+
+| Key | Action |
+| --- | --- |
+| `h` | Shortcuts menu |
+| `n` | New session |
+| `Shift+X` | Close session |
+| `s` | Session picker |
+| `l` | Previous session |
+| `c` | New window |
+| `d` | Detach. Everything keeps running |
+
+The green footer shows your sessions as tabs; click one to switch. On a Mac, set your terminal's Option key to send Meta/Escape, or use Ctrl+B.
+
+### From inside Claude Code or Grok
+
+In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
+
+- **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db --claude --folder db`.
+- **`/ds api --claude --folder api`** or **`/ds api --wt web-test`** starts that session.
+- **`/ds sessions`** shows every session on every machine.
+- **`/ds machine-list`** shows your machines.
+
+The agent starts or opens the session on the machine it runs on and switches your terminal to it. Outside tmux it can't switch, so it tells you to run `dev-session NAME`. `setup.sh` installs both commands in `~/.claude/skills/`, which Grok reads too; a skill of the same name that you made yourself is left alone.
+
+## After a reboot
+
+When you log in, every session you hadn't closed is back in the footer, in its folder:
+
+- **Shells** are ready to use.
+- **Agents** wait for you. Their tab says `Claude was stopped by a reboot. To start it again run: dev-session NAME`. Run that and the agent continues its previous conversation in the same tab.
+
+This works because `dev-session` gives Claude and Grok a conversation ID when it first starts them. Only the session, its folder and its conversation come back, not scrollback or other running commands.
+
+## Multiple machines
+
+From the machine with the repository:
+
+```bash
+dev-session machine add homeserver me@192.168.1.20
+```
+
+That command does three things:
+1. It sets up key-based SSH if needed (you type the machine's password once).
+2. It copies this repository to the machine and installs it there. The machine needs no GitHub access.
+3. It registers the machine, so `list` and `--machine homeserver` work.
+
+If sessions on a machine belong to another account, add `--run-as USER`. The SSH account then needs passwordless `sudo` for that user. It is usually simpler to connect as that account directly (`root@host`).
+
+Keep every machine current with `dev-session upgrade --machine all`. It pulls this repository, then reinstalls on each machine. Running sessions are left alone.
+
+### Reach your machines from anywhere with Tailscale
+
+An address like `192.168.1.20` only works on your home network; away from it, the machine shows as `unreachable`. With [Tailscale](https://tailscale.com) on every machine, each one gets a name that works wherever you are. `dev-session` needs no setting for this: use the Tailscale name as the host.
+
+```bash
+tailscale status                                   # the names of your machines
+dev-session machine add homeserver me@homeserver   # or me@homeserver.your-tailnet.ts.net
+```
+
+To move a machine you already added over to Tailscale, run `machine add` again with the same name and the new host. Its sessions keep running.
+
+SSH works over Tailscale as usual: key login set up by `machine add` (on a Mac, turn on Remote Login), or [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh) on Linux, which needs no keys. With Tailscale SSH, use an `accept` rule, not `check`: `check` asks you to sign in again in a browser from time to time, and `dev-session` connects without a terminal, so it would show the machine as `unreachable` until you do.
+
+## Folders and worktrees
+
+Each machine has a project folder, the folder that holds your projects (for example `~/dev`). The first time you start a session on a machine, `dev-session` asks for it (a full path to an existing folder) and remembers it. Change it any time with `dev-session --set-root DIR [--machine NAME]`. For another machine, give a full path or quote `~`, so it means the home folder there. Without a terminal to ask in (scripts, agents), starting a session before it is set stops with an error that says how to set it.
+
+A new session starts in the project folder. `--folder api` starts it in `~/dev/api` instead (nested paths like `clients/acme` work too), and a full path like `--folder /srv/app` is used as it is. Existing sessions keep their folders.
+
+`dev-session api --wt web-test` finds session `api` on whichever machine runs it and, on that machine, creates a Git worktree of `api`'s repository beside it (`~/dev/api-wt-web-test`) on branch `web-test`, from `api`'s current commit, or checks the branch out if it already exists. It then opens a new session `web-test` there, running the same agent; `api` is left as it is. Running it again just opens `web-test`. Nothing is ever pulled, merged or deleted for you.
+
+## Files
+
+The project used to be called tmux-session-manager. The config, install and service names below still use that name, so existing installs keep working.
+
+| Location | Contents |
+| --- | --- |
+| `~/.local/bin/dev-session` | The command |
+| `~/.local/share/dev-session/` | One record per session |
+| `~/.config/tmux-session-manager/machines.json` | Your registered machines |
+| `~/.config/tmux-session-manager/local.tmux.conf` | Your own tmux tweaks for this machine |
+| `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |
+
+## Troubleshooting
+
+| Problem | Fix |
+| --- | --- |
+| Option+B types a character | Set Option to Meta/Escape in your terminal, or use Ctrl+B |
+| `dev-session: command not found` | Add `~/.local/bin` to your PATH |
+| A machine shows `unreachable` | Check `ssh HOST` works, then run `machine add` again. If it only works at home, see [Tailscale](#reach-your-machines-from-anywhere-with-tailscale) |
+| `Executable not found: claude` | Install Claude Code on that machine and sign in |
+| An old Grok session won't come back | `dev-session set-id NAME --id ID`, using the ID or title Grok shows |
+
+Rarely needed: `dev-session adopt NAME [--claude|--grok]` registers a tmux session started outside `dev-session`, and `--detach` starts a session without attaching (for scripts).
+
+## Development
+
+```
+bin/dev-session            the CLI (one Python file, standard library only)
+config/tmux.conf           keys, menu and footer
+platform/restore_hook.py   launchd / systemd hook that restores sessions at login
+setup.sh                   installer
+tests/                     integration tests (CI on macOS and Linux)
+AGENTS.md                  setup instructions for AI agents (CLAUDE.md points to it)
+```
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests run against a throwaway home folder and tmux socket, never your real sessions. Agents, `ssh` and the init system are replaced by stubs.
+
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)

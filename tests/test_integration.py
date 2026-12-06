@@ -1,0 +1,734 @@
+"""Integration tests for dev-session.
+
+Every test runs against a throwaway HOME, project folder and tmux socket directory
+(TMUX_TMPDIR), never the user's live tmux server. Programs that would reach
+the network, the init system or a real agent are stubs on PATH that log their
+arguments. The ssh stub runs the "remote" command locally with a separate
+HOME and tmux socket, so remote install and dispatch are exercised end to end.
+
+These are behaviour/property tests: they assert state (sessions, records,
+files, logged arguments) and wait explicitly on conditions, never on fixed
+sleeps.
+"""
+import json, os, pathlib, pty, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BIN = ROOT / 'bin' / 'dev-session'
+
+LOG = '''#!/usr/bin/env bash
+{ printf '%s\\n' "$@"; printf '%s\\n' '--END--'; } >> "$STUB_LOG/$(basename "$0").log"
+'''
+SSH = LOG + r'''
+args=("$@"); i=0; host=""
+while [ $i -lt ${#args[@]} ]; do
+  case "${args[$i]}" in
+    -o) i=$((i+2)) ;;
+    -t|-T) i=$((i+1)) ;;
+    *) host="${args[$i]}"; cmd=("${args[@]:$((i+1))}"); break ;;
+  esac
+done
+[ "$host" = unreachable ] && { echo "ssh: connect: no route" >&2; exit 255; }
+if [ -n "$SSH_NEEDS_KEY" ] && [ ! -e "$STUB_LOG/key-copied" ]; then echo "Permission denied" >&2; exit 255; fi
+HOME="$REMOTE_HOME" TMUX_TMPDIR="$REMOTE_TMUX_TMPDIR" exec sh -c "${cmd[*]}"
+'''
+STUBS = {
+    'claude': LOG + 'exec sleep 600\n',          # agents stay alive like the real thing
+    'grok': LOG + 'exec sleep 600\n',
+    'ssh': SSH,
+    'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
+    'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
+    'ssh-copy-id': LOG + 'touch "$STUB_LOG/key-copied"\n',
+    'systemctl': LOG,
+    'launchctl': LOG,
+    'crontab': '#!/usr/bin/env bash\nexit 0\n',
+}
+
+
+def wait_for(cond, timeout=10.0, what='condition'):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = cond()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError('Timed out waiting for ' + what)
+
+
+class Env(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='ds-')).resolve()
+        self.home = self.tmp / 'home'
+        self.rhome = self.tmp / 'rhome'
+        self.dev = self.tmp / 'dev'
+        self.logs = self.tmp / 'logs'
+        stubs = self.tmp / 'stubs'
+        self.sock, self.rsock = self.tmp / 's', self.tmp / 'r'
+        for d in (self.home, self.rhome, self.dev, self.logs, stubs, self.sock, self.rsock):
+            d.mkdir()
+        for name, body in STUBS.items():
+            p = stubs / name
+            p.write_text(body)
+            p.chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_'))}
+        env.update(HOME=str(self.home), TMUX_TMPDIR=str(self.sock),
+                   REMOTE_HOME=str(self.rhome), REMOTE_TMUX_TMPDIR=str(self.rsock),
+                   STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''),
+                   SHELL='/bin/sh', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
+                   GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid', GIT_CONFIG_NOSYSTEM='1')
+        self.env = env
+        self.data = self.home / '.local/share/dev-session'
+        (self.rhome / 'dev').mkdir()
+        for home, root in ((self.home, self.dev), (self.rhome, self.rhome / 'dev')):   # project folders
+            cfg = home / '.config/tmux-session-manager'; cfg.mkdir(parents=True)
+            (cfg / 'dev_root').write_text(str(root) + '\n')
+
+    def tearDown(self):
+        for sock in (self.sock, self.rsock):
+            subprocess.run(['tmux', 'kill-server'], env=dict(self.env, TMUX_TMPDIR=str(sock)), capture_output=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # helpers
+    def ds(self, *args, ok=True, exe=None, env=None):
+        r = subprocess.run([sys.executable, str(exe or BIN), *args], env=env or self.env,
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        if ok and r.returncode:
+            self.fail('dev-session %s failed (%d):\n%s%s' % (' '.join(args), r.returncode, r.stdout, r.stderr))
+        return r
+
+    def sh(self, *args, cwd=None):
+        return subprocess.run(args, env=self.env, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def tmux(self, *args, sock=None):
+        return subprocess.run(['tmux', *args], env=dict(self.env, TMUX_TMPDIR=str(sock or self.sock)),
+                              capture_output=True, text=True)
+
+    def sessions(self, sock=None):
+        r = self.tmux('list-sessions', '-F', '#{session_name}', sock=sock)
+        return set(r.stdout.split()) if r.returncode == 0 else set()
+
+    def record(self, name):
+        return json.loads((self.data / (name + '.json')).read_text())
+
+    def log(self, name):
+        p = self.logs / (name + '.log')
+        calls, cur = [], []
+        for line in (p.read_text().splitlines() if p.exists() else []):
+            if line == '--END--':
+                calls.append(cur); cur = []
+            else:
+                cur.append(line)
+        return calls
+
+    def wait_log(self, name, count):
+        return wait_for(lambda: len(self.log(name)) >= count and self.log(name), what='%s call %d' % (name, count))
+
+    def transcript(self, cid):
+        d = self.home / '.claude/projects/p'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (cid + '.jsonl')).write_text('{}\n')
+
+    def kill_server(self):
+        self.tmux('kill-server')
+        wait_for(lambda: not self.sessions(), what='server exit')
+
+    def root(self, home):
+        return pathlib.Path((home / '.config/tmux-session-manager/dev_root').read_text().strip())
+
+    def repo(self, name, base=None):
+        path = (base or self.dev) / name
+        self.sh('git', 'init', '-q', str(path))
+        (path / 'README').write_text('x\n')
+        self.sh('git', 'add', '.', cwd=path)
+        self.sh('git', 'commit', '-qm', 'init', cwd=path)
+        return path
+
+    def checkout(self):
+        """Bare origin + checkout of this repository's committed HEAD."""
+        origin = self.tmp / 'origin.git'
+        self.sh('git', 'clone', '-q', '--bare', str(ROOT), str(origin))
+        head = self.sh('git', '-C', str(ROOT), 'rev-parse', 'HEAD')   # CI checkouts are detached
+        self.sh('git', '--git-dir', str(origin), 'branch', '-f', 'test-main', head)
+        self.sh('git', '--git-dir', str(origin), 'symbolic-ref', 'HEAD', 'refs/heads/test-main')
+        work = self.tmp / 'checkout'
+        self.sh('git', 'clone', '-q', str(origin), str(work))
+        return origin, work
+
+    def install(self):
+        origin, work = self.checkout()
+        self.sh('bash', str(work / 'setup.sh'))
+        return origin, work, self.home / '.local/bin/dev-session'
+
+    def push_change(self, origin, text):
+        other = self.tmp / ('other-' + uuid.uuid4().hex[:6])
+        self.sh('git', 'clone', '-q', str(origin), str(other))
+        (other / 'CHANGE').write_text(text)
+        self.sh('git', 'add', '.', cwd=other)
+        self.sh('git', 'commit', '-qm', 'change', cwd=other)
+        self.sh('git', 'push', '-q', cwd=other)
+
+
+class Sessions(Env):
+    def test_shell_session_created_and_registered(self):
+        self.ds('alpha', '--detach')
+        self.assertIn('alpha', self.sessions())
+        v = self.record('alpha')
+        self.assertEqual((v['agent'], v['enabled']), ('shell', True))
+
+    def test_invalid_name_rejected(self):
+        r = self.ds('bad.name', '--detach', ok=False)
+        self.assertIn('Invalid name', r.stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_existing_session_is_not_duplicated(self):
+        self.ds('alpha', '--detach')
+        self.ds('alpha', '--detach')
+        self.assertEqual(len(self.tmux('list-windows', '-t', '=alpha').stdout.splitlines()), 1)
+
+    def test_claude_launch_records_session_id(self):
+        self.ds('agent', '--claude', '--detach')
+        cid = self.record('agent')['conversation_id']
+        uuid.UUID(cid)
+        self.assertEqual(self.wait_log('claude', 1)[0], ['--name', 'agent', '--session-id', cid])
+
+    def test_stopped_session_comes_back_with_same_conversation(self):
+        self.ds('agent', '--claude', '--detach')
+        cid = self.record('agent')['conversation_id']
+        self.wait_log('claude', 1)                       # stop must not race the launch
+        self.transcript(cid)                             # the conversation was used
+        self.ds('stop', 'agent', '--yes')
+        self.assertNotIn('agent', self.sessions())
+        self.assertFalse(self.record('agent')['enabled'])
+        self.ds('agent', '--detach')
+        self.assertIn('agent', self.sessions())
+        self.assertTrue(self.record('agent')['enabled'])
+        self.assertEqual(self.wait_log('claude', 2)[-1], ['--resume', cid])
+
+    def test_unused_claude_conversation_restarts_under_same_id(self):
+        self.ds('agent', '--claude', '--detach')
+        cid = self.record('agent')['conversation_id']
+        self.wait_log('claude', 1)
+        self.kill_server()
+        self.ds('agent', '--detach')
+        self.assertEqual(self.wait_log('claude', 2)[-1], ['--name', 'agent', '--session-id', cid])
+
+    def test_agent_mismatch_refused(self):
+        self.ds('agent', '--claude', '--detach')
+        r = self.ds('agent', '--grok', '--detach', ok=False)
+        self.assertIn('is a claude session', r.stderr)
+
+    def test_grok_launch_records_session_id_and_resumes(self):
+        self.ds('g', '--grok', '--detach')
+        cid = self.record('g')['conversation_id']
+        uuid.UUID(cid)
+        self.assertEqual(self.wait_log('grok', 1)[0], ['--session-id', cid])
+        self.ds('stop', 'g', '--yes')
+        self.ds('g', '--detach')                              # never used: fresh, same ID
+        self.assertEqual(self.wait_log('grok', 2)[-1], ['--session-id', cid])
+        (self.home / '.grok/sessions/p' / cid).mkdir(parents=True)   # Grok saved the conversation
+        self.ds('stop', 'g', '--yes')
+        self.ds('g', '--detach')
+        self.assertEqual(self.wait_log('grok', 3)[-1], ['--resume', cid])
+
+    def test_adopted_agent_without_id_needs_set_id(self):
+        self.tmux('new-session', '-d', '-s', 'old')
+        self.ds('adopt', 'old', '--grok')
+        self.ds('stop', 'old', '--yes')
+        self.assertIn('set-id', self.ds('old', '--detach', ok=False).stderr)
+        self.ds('set-id', 'old', '--id', 'native-123')
+        self.ds('old', '--detach')
+        self.assertEqual(self.wait_log('grok', 1)[-1], ['--resume', 'native-123'])
+
+    def test_adopt_registers_existing_session(self):
+        work = self.tmp / 'work'; work.mkdir()
+        self.tmux('new-session', '-d', '-s', 'legacy', '-c', str(work))
+        self.ds('adopt', 'legacy', '--claude', '--id', 'abc')
+        v = self.record('legacy')
+        self.assertEqual((v['agent'], v['conversation_id'], v['cwd'], v['enabled']), ('claude', 'abc', str(work), True))
+        self.assertIn('Already registered', self.ds('adopt', 'legacy', ok=False).stderr)
+
+
+class Listing(Env):
+    def test_list_shows_registered_and_unmanaged(self):
+        self.ds('one', '--detach')
+        self.ds('two', '--claude', '--detach')
+        self.wait_log('claude', 1)
+        self.tmux('new-session', '-d', '-s', 'raw')
+        self.ds('three', '--detach')
+        self.ds('stop', 'three', '--yes')
+        rows = {r['name']: r for r in json.loads(self.ds('list', '--json').stdout)}
+        self.assertEqual(set(rows), {'one', 'two', 'raw'})   # stopped sessions are hidden
+        self.assertEqual((rows['two']['agent'], rows['two']['state']), ('claude', 'running'))
+        self.assertEqual(rows['raw']['agent'], '-')
+        table = self.ds('list').stdout.splitlines()
+        self.assertEqual(table[0].split(), ['MACHINE', 'NAME', 'AGENT', 'STATE', 'CWD'])
+
+    def test_offline_state(self):
+        self.ds('one', '--detach')
+        self.kill_server()
+        rows = json.loads(self.ds('list', '--json').stdout)
+        self.assertEqual([(r['name'], r['state']) for r in rows], [('one', 'offline')])
+
+    def test_empty(self):
+        self.assertIn('No sessions', self.ds('list').stdout)
+
+    def test_help_hides_plumbing(self):
+        out = self.ds('--help').stdout
+        for word in ('machine add', 'upgrade', '--claude', '--folder', '--wt', '--set-root'):
+            self.assertIn(word, out)
+        for word in ('--detach', '--cwd', '--json', 'adopt', 'set-id', 'restore', '--project', '--main'):
+            self.assertNotIn(word, out)
+
+
+class Folders(Env):
+    def test_new_session_starts_in_project_folder(self):
+        self.ds('s', '--detach')
+        self.assertEqual(self.record('s')['cwd'], str(self.dev))
+
+    def test_folder_relative_nested_and_absolute(self):
+        (self.dev / 'clients/acme').mkdir(parents=True)
+        elsewhere = self.tmp / 'elsewhere'; elsewhere.mkdir()
+        self.ds('a', '--folder', 'clients/acme', '--detach')
+        self.ds('b', '--folder', str(elsewhere), '--detach')
+        self.assertEqual(self.record('a')['cwd'], str(self.dev / 'clients/acme'))
+        self.assertEqual(self.record('b')['cwd'], str(elsewhere))
+
+    def test_missing_folder_refused(self):
+        r = self.ds('c', '--folder', 'nope', '--detach', ok=False)
+        self.assertIn('Folder not found', r.stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_no_project_folder_without_terminal_is_an_error(self):
+        (self.home / '.config/tmux-session-manager/dev_root').unlink()
+        r = self.ds('d', '--detach', ok=False)
+        self.assertIn('No project folder set', r.stderr)
+        self.assertIn('--set-root', r.stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_set_root_changes_the_default(self):
+        code = self.tmp / 'code'; code.mkdir()
+        self.assertIn(str(code), self.ds('--set-root', str(code)).stdout)
+        self.ds('e', '--detach')
+        self.assertEqual(self.record('e')['cwd'], str(code))
+
+    def test_set_root_rejects_missing_folder(self):
+        r = self.ds('--set-root', str(self.tmp / 'nope'), ok=False)
+        self.assertIn('Not a folder', r.stderr)
+        self.assertEqual(self.root(self.home), self.dev)
+
+
+class Worktrees(Env):
+    def test_wt_creates_worktree_session_beside_source(self):
+        self.repo('api')
+        self.ds('api', '--folder', 'api', '--claude', '--detach')
+        self.ds('api', '--wt', 'web-test', '--detach')
+        wt = self.dev / 'api-wt-web-test'
+        self.assertEqual(self.sh('git', '-C', str(wt), 'branch', '--show-current'), 'web-test')
+        v = self.record('web-test')
+        self.assertEqual((v['agent'], v['cwd']), ('claude', str(wt)))
+        self.assertEqual(self.record('api')['cwd'], str(self.dev / 'api'))   # source untouched
+        self.assertEqual(self.sessions(), {'api', 'web-test'})
+
+    def test_wt_checks_out_existing_branch(self):
+        repo = self.repo('api')
+        self.sh('git', '-C', str(repo), 'branch', 'web-test')
+        self.ds('api', '--folder', 'api', '--detach')
+        self.ds('api', '--wt', 'web-test', '--detach')
+        self.assertEqual(self.sh('git', '-C', str(self.dev / 'api-wt-web-test'), 'branch', '--show-current'), 'web-test')
+
+    def test_wt_again_just_opens_it(self):
+        self.repo('api')
+        self.ds('api', '--folder', 'api', '--detach')
+        self.ds('api', '--wt', 'web-test', '--detach')
+        self.ds('api', '--wt', 'web-test', '--detach')
+        self.assertEqual(len(self.tmux('list-windows', '-t', '=web-test').stdout.splitlines()), 1)
+
+    def test_wt_needs_source_session_and_git(self):
+        self.assertIn('No session named', self.ds('nope', '--wt', 'x', '--detach', ok=False).stderr)
+        (self.dev / 'plain').mkdir()
+        self.ds('plain', '--folder', 'plain', '--detach')
+        self.assertIn('not in a git repository', self.ds('plain', '--wt', 'x', '--detach', ok=False).stderr)
+        self.assertEqual(self.sessions(), {'plain'})
+
+
+    def test_slash_command_contract(self):
+        # skills/dev-session/SKILL.md runs these and switches to the name it prints
+        self.repo('api')
+        cmd = ('--machine', 'local', '--detach')
+        self.assertEqual(self.ds('api', '--folder', 'api', *cmd).stdout.strip(), 'Session api running')
+        self.assertEqual(self.ds('api', *cmd).stdout.strip(), 'Session api running')
+        self.assertEqual(self.ds('api', '--wt', 'web-test', *cmd).stdout.strip(), 'Session web-test running')
+        rows = json.loads(self.ds('list', '--json').stdout)
+        self.assertEqual(sorted(r['name'] for r in rows), ['api', 'web-test'])
+        self.assertTrue(all({'name', 'agent', 'state', 'cwd'} <= set(r) for r in rows))
+
+
+class Restore(Env):
+    def test_restore_rebuilds_tabs_without_starting_agents(self):
+        self.ds('shell1', '--detach')
+        self.ds('agent', '--claude', '--detach')
+        self.wait_log('claude', 1)
+        self.ds('gone', '--detach')
+        self.ds('stop', 'gone', '--yes')
+        self.kill_server()
+        self.assertIn('agents were not started', self.ds('restore').stdout)
+        self.assertEqual(self.sessions(), {'shell1', 'agent'})
+        self.assertEqual(len(self.log('claude')), 1)            # no agent started
+        pane = wait_for(lambda: 'dev-session agent' in self.tmux('capture-pane', '-p', '-t', '=agent:').stdout
+                        and self.tmux('capture-pane', '-p', '-t', '=agent:').stdout, what='placeholder text')
+        self.assertIn('stopped by a reboot', pane)
+        states = {r['name']: r['state'] for r in json.loads(self.ds('list', '--json').stdout)}
+        self.assertEqual(states, {'shell1': 'running', 'agent': 'waiting'})
+
+    def test_opening_restored_agent_starts_it_in_same_session(self):
+        self.ds('agent', '--claude', '--detach')
+        cid = self.record('agent')['conversation_id']
+        self.wait_log('claude', 1)
+        self.transcript(cid)
+        self.kill_server()
+        self.ds('restore')
+        self.ds('agent', '--detach')
+        self.assertEqual(self.wait_log('claude', 2)[-1], ['--resume', cid])
+        self.assertEqual(json.loads(self.ds('list', '--json').stdout)[0]['state'], 'running')
+        self.assertEqual(len(self.tmux('list-windows', '-t', '=agent').stdout.splitlines()), 1)
+
+    def test_restore_skipped_when_tmux_running(self):
+        self.ds('live', '--detach')
+        self.assertIn('nothing to restore', self.ds('restore').stdout)
+        self.assertEqual(self.sessions(), {'live'})
+
+
+class Machines(Env):
+    def test_add_installs_and_registers(self):
+        _, _, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe)
+        self.assertEqual(json.loads((self.home / '.config/tmux-session-manager/machines.json').read_text()),
+                         {'box': {'host': 'user@box'}})
+        self.assertTrue(os.access(self.rhome / '.local/bin/dev-session', os.X_OK))
+        self.assertTrue((self.rhome / '.local/share/tmux-session-manager/src/setup.sh').exists())
+        self.assertTrue((self.rhome / '.claude/skills/ds/SKILL.md').exists())
+        self.assertEqual(self.log('ssh-copy-id'), [])            # key login already worked
+
+    def test_add_sets_up_key_login_when_missing(self):
+        _, _, exe = self.install()
+        env = dict(self.env, SSH_NEEDS_KEY='1')
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe, env=env)
+        self.assertTrue((self.home / '.ssh/id_ed25519.pub').exists())
+        self.assertEqual(self.log('ssh-copy-id'), [['user@box']])
+
+    def test_add_with_run_as_uses_sudo(self):
+        _, _, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', '--run-as', 'root', exe=exe)
+        self.assertTrue(any('root' in c for c in self.log('sudo')))
+
+    def test_add_rejects_bad_input(self):
+        self.assertNotEqual(self.ds('machine', 'add', 'box', '-oProxyCommand=x', ok=False).returncode, 0)
+        self.assertIn('Invalid host', self.ds('machine', 'add', 'box', '--', '-oProxyCommand=x', ok=False).stderr)
+        self.assertEqual(self.log('ssh'), [])
+        self.assertIn('reserved', self.ds('machine', 'add', 'all', 'h', ok=False).stderr)
+
+    def test_remote_dispatch_and_aggregate_list(self):
+        _, _, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe)
+        self.ds('here', '--detach', exe=exe)
+        self.ds('there', '--detach', '--machine', 'box', exe=exe)
+        self.ds('there2', '--detach', '--machine=box', exe=exe)
+        self.assertEqual(self.sessions(sock=self.rsock), {'there', 'there2'})
+        self.assertNotIn('there', self.sessions())
+        out = self.ds('list', exe=exe).stdout
+        self.assertRegex(out, r'local\s+here\s')
+        self.assertRegex(out, r'box\s+there\s')
+
+    def test_unreachable_machine_listed(self):
+        cfg = self.home / '.config/tmux-session-manager'
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / 'machines.json').write_text(json.dumps({'gone': {'host': 'unreachable'}}))
+        self.assertRegex(self.ds('list').stdout, r'gone\s+-\s+-\s+unreachable')
+
+    def test_unknown_machine(self):
+        self.assertIn('Unknown machine', self.ds('x', '--machine', 'nope', ok=False).stderr)
+
+    def test_machine_list(self):
+        self.assertIn('No machines', self.ds('machine', 'list').stdout)
+        cfg = self.home / '.config/tmux-session-manager'
+        (cfg / 'machines.json').write_text(json.dumps({'box': {'host': 'user@box'},
+                                                       'gone': {'host': 'unreachable', 'run_as': 'root'}}))
+        out = self.ds('machine', 'list').stdout
+        self.assertRegex(out, r'NAME\s+HOST\s+RUN-AS\s+STATE')
+        self.assertRegex(out, r'box\s+user@box\s+-\s+reachable')
+        self.assertRegex(out, r'gone\s+unreachable\s+root\s+unreachable')
+        self.assertIn('usage', self.ds('machine', 'lst', ok=False).stderr)
+
+
+class MachineHelpers(Env):
+    """Registered test machines and a pseudo-terminal driver. No tests of its own."""
+    UP, DOWN, ENTER, ESC = '\x1b[A', '\x1b[B', '\r', '\x1b'
+
+    def machines(self, **hosts):
+        wrapper = self.tmp / 'remote-dev-session'
+        wrapper.write_text('#!/bin/sh\nexec %s %s "$@"\n' % (sys.executable, BIN))
+        wrapper.chmod(0o755)
+        cfg = self.home / '.config/tmux-session-manager'
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / 'machines.json').write_text(json.dumps(
+            {k: {'host': h, 'executable': str(wrapper)} for k, h in hosts.items()}))
+
+    def start_tty(self, *args):
+        master, slave = pty.openpty()
+        p = subprocess.Popen([sys.executable, str(BIN), *args], env=dict(self.env, TERM='xterm'),
+                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        out = []
+        def read():
+            while True:
+                try: data = os.read(master, 4096)
+                except OSError: return
+                if not data: return
+                out.append(data.decode(errors='replace'))
+        threading.Thread(target=read, daemon=True).start()
+        def cleanup():
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError): pass   # macOS: group already exited
+            p.wait(); os.close(master)
+        self.addCleanup(cleanup)
+        return p, master, lambda: ''.join(out)
+
+    def key(self, master, k):
+        os.write(master, k.encode())
+
+
+class MachinePicker(MachineHelpers):
+    """`dev-session NAME` typed in a terminal without --machine. Runs under a
+    pseudo-terminal; asserts where sessions end up, never on screen layout."""
+
+    def test_new_claude_session_defaults_to_this_machine(self):
+        self.machines(box='user@box')
+        p, master, screen = self.start_tty('new1', '--claude')
+        wait_for(lambda: 'on which machine' in screen(), what='picker')
+        self.assertIn('box', screen())
+        self.key(master, self.ENTER)
+        wait_for(lambda: 'new1' in self.sessions(), what='local session')
+        self.assertNotIn('new1', self.sessions(sock=self.rsock))
+
+    def test_arrow_selects_other_machine_and_skips_unreachable(self):
+        self.machines(gone='unreachable', box='user@box')
+        p, master, screen = self.start_tty('new2', '--claude')
+        wait_for(lambda: 'on which machine' in screen() and 'unreachable' in screen(), what='picker')
+        self.key(master, self.DOWN)                       # one step down skips "gone"
+        wait_for(lambda: '> box' in screen(), what='highlight on box')
+        self.key(master, self.ENTER)
+        wait_for(lambda: 'new2' in self.sessions(sock=self.rsock), what='session on box')
+        self.assertNotIn('new2', self.sessions())
+        self.assertEqual(self.wait_log('claude', 1)[0][:2], ['--name', 'new2'])
+
+    def test_new_grok_session_also_asks(self):
+        self.machines(box='user@box')
+        p, master, screen = self.start_tty('g1', '--grok')
+        wait_for(lambda: 'on which machine' in screen(), what='picker')
+        self.key(master, self.DOWN)
+        wait_for(lambda: '> box' in screen(), what='highlight on box')
+        self.key(master, self.ENTER)
+        wait_for(lambda: 'g1' in self.sessions(sock=self.rsock), what='session on box')
+        self.assertNotIn('g1', self.sessions())
+        self.assertEqual(self.wait_log('grok', 1)[0][0], '--session-id')
+
+    def test_escape_cancels_without_starting_anything(self):
+        self.machines(box='user@box')
+        p, master, screen = self.start_tty('new3', '--claude')
+        wait_for(lambda: 'on which machine' in screen(), what='picker')
+        self.key(master, self.DOWN)
+        wait_for(lambda: '> box' in screen(), what='highlight on box')
+        self.key(master, self.ESC)
+        self.assertNotEqual(p.wait(timeout=10), 0)
+        self.assertIn('Cancelled', screen())
+        self.assertEqual((self.sessions(), self.sessions(sock=self.rsock)), (set(), set()))
+        self.assertEqual(self.log('claude'), [])
+
+    def test_existing_remote_session_opens_there_without_picker(self):
+        self.machines(box='user@box')
+        self.ds('there', '--detach', '--machine', 'box')
+        p, master, screen = self.start_tty('there')
+        wait_for(lambda: any('there --machine local' in ' '.join(c) for c in self.log('ssh')), what='forward to box')
+        self.assertNotIn('on which machine', screen())
+        self.assertNotIn('there', self.sessions())
+        self.assertEqual(self.sessions(sock=self.rsock), {'there'})
+
+    def test_new_shell_session_also_asks(self):
+        self.machines(box='user@box')
+        p, master, screen = self.start_tty('plain')
+        wait_for(lambda: 'on which machine' in screen(), what='picker')
+        self.key(master, self.ENTER)
+        wait_for(lambda: 'plain' in self.sessions(), what='local session')
+        self.assertNotIn('plain', self.sessions(sock=self.rsock))
+
+    def test_detach_in_a_terminal_skips_picker(self):
+        self.machines(box='user@box')
+        p, master, screen = self.start_tty('quiet', '--claude', '--detach')
+        self.assertEqual(p.wait(timeout=20), 0)
+        self.assertIn('quiet', self.sessions())
+        self.assertNotIn('on which machine', screen())
+        self.assertEqual(self.log('ssh'), [])             # no lookup either
+
+    def test_no_terminal_skips_picker(self):
+        self.machines(box='user@box')
+        self.ds('script', '--claude', ok=False)           # no terminal: the final attach fails, the session stays
+        self.assertIn('script', self.sessions())
+        self.assertEqual(self.log('ssh'), [])
+
+
+class AgentPathAndProjectRoot(MachineHelpers):
+    def test_agent_in_home_local_bin_found_without_it_on_path(self):
+        local_bin = self.home / '.local/bin'; local_bin.mkdir(parents=True)
+        shutil.copy(self.tmp / 'stubs/claude', local_bin / 'claude')
+        (self.tmp / 'stubs/claude').unlink()
+        # Only the test HOME's ~/.local/bin may have claude: drop every PATH entry
+        # with one, such as the developer's own ~/.local/bin with the real program.
+        path = os.pathsep.join(d for d in self.env['PATH'].split(os.pathsep)
+                               if not os.access(os.path.join(d, 'claude'), os.X_OK))
+        env = dict(self.env, PATH=path)
+        self.assertNotIn(str(local_bin), path)
+        self.ds('agent', '--claude', '--detach', env=env)
+        self.assertIn('agent', self.sessions())
+        self.assertEqual(self.wait_log('claude', 1)[0][:2], ['--name', 'agent'])
+
+    def test_first_use_asks_for_project_folder_in_terminal(self):
+        (self.home / '.config/tmux-session-manager/dev_root').unlink()
+        code = self.tmp / 'code'; code.mkdir()
+        p, master, screen = self.start_tty('first')
+        wait_for(lambda: 'Project folder for this machine' in screen(), what='prompt')
+        self.key(master, str(self.tmp / 'nope') + '\r')
+        wait_for(lambda: 'Not an existing folder' in screen(), what='retry message')
+        self.key(master, str(code) + '\r')
+        wait_for(lambda: 'first' in self.sessions(), what='session')
+        self.assertEqual(self.record('first')['cwd'], str(code))
+        self.assertEqual(self.root(self.home), code)
+
+    def test_end_of_input_at_prompt_cancels(self):
+        (self.home / '.config/tmux-session-manager/dev_root').unlink()
+        p, master, screen = self.start_tty('first')
+        wait_for(lambda: 'Project folder for this machine' in screen(), what='prompt')
+        self.key(master, '\x04')                               # Ctrl+D
+        self.assertNotEqual(p.wait(timeout=10), 0)
+        self.assertIn('Cancelled', screen())
+        self.assertFalse((self.home / '.config/tmux-session-manager/dev_root').exists())
+        self.assertEqual(self.sessions(), set())
+
+    def test_set_root_on_another_machine(self):
+        self.machines(box='user@box')
+        rroot = self.rhome / 'code'; rroot.mkdir()
+        self.ds('--set-root', str(rroot), '--machine', 'box')
+        self.assertEqual(self.root(self.rhome), rroot)
+        self.assertEqual(self.root(self.home), self.dev)
+
+    def test_wt_finds_source_session_on_another_machine(self):
+        self.machines(box='user@box')
+        self.repo('api', base=self.rhome / 'dev')
+        self.ds('api', '--folder', 'api', '--detach', '--machine', 'box')
+        self.ds('api', '--wt', 'web-test', '--detach')
+        self.assertEqual(self.sessions(sock=self.rsock), {'api', 'web-test'})
+        self.assertTrue((self.rhome / 'dev/api-wt-web-test').is_dir())
+        self.assertEqual(self.sessions(), set())
+
+
+class InstallUpgrade(Env):
+    def test_setup_installs_restore_hook_and_is_idempotent(self):
+        _, work = self.checkout()
+        (self.home / '.tmux.conf').write_text('set -g history-limit 5000\n')
+        if sys.platform == 'darwin':
+            agents = self.home / 'Library/LaunchAgents'; agents.mkdir(parents=True)
+            (agents / 'com.tmux-session-manager.backup.plist').write_text('old')   # from earlier versions
+        self.sh('bash', str(work / 'setup.sh'))
+        self.sh('bash', str(work / 'setup.sh'))
+        conf = (self.home / '.tmux.conf').read_text()
+        self.assertTrue(conf.startswith('set -g history-limit 5000\n'))
+        self.assertEqual(conf.count('tmux-session-manager/tmux.conf"'), 1)
+        self.assertEqual(len(list(self.home.glob('.tmux.conf.backup.*'))), 1)
+        if sys.platform == 'darwin':
+            self.assertEqual(sorted(p.name for p in agents.iterdir()), ['com.tmux-session-manager.restore.plist'])
+        else:
+            units = self.home / '.config/systemd/user'
+            self.assertEqual(sorted(p.name for p in units.iterdir()), ['tmux-session-manager-restore.service'])
+            self.assertIn(['--user', 'enable', 'tmux-session-manager-restore.service'], self.log('systemctl'))
+
+    def test_setup_installs_slash_command_skills(self):
+        _, work = self.checkout()
+        skills = self.home / '.claude/skills'
+        self.sh('bash', str(work / 'setup.sh'))
+        self.sh('bash', str(work / 'setup.sh'))
+        src = (work / 'skills/dev-session/SKILL.md').read_text()
+        self.assertEqual((skills / 'dev-session/SKILL.md').read_text(), src)
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), src.replace('name: dev-session\n', 'name: ds\n', 1))
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ['dev-session', 'ds'])
+        # someone else's /ds is left alone
+        (skills / 'ds/SKILL.md').write_text('---\nname: ds\n---\nmine\n')
+        out = self.sh('bash', str(work / 'setup.sh'))
+        self.assertIn('Skipped /ds', out)
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), '---\nname: ds\n---\nmine\n')
+
+    def test_setup_rejects_options(self):
+        _, work = self.checkout()
+        r = subprocess.run(['bash', str(work / 'setup.sh'), '--enable-scheduling'], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.home / '.local/bin/dev-session').exists())
+
+    def test_upgrade_fast_forwards_and_keeps_sessions(self):
+        origin, work, exe = self.install()
+        self.ds('survivor', '--detach', exe=exe)
+        self.push_change(origin, 'v2\n')
+        self.ds('upgrade', exe=exe)
+        self.assertEqual((work / 'CHANGE').read_text(), 'v2\n')
+        self.assertIn('survivor', self.sessions())
+
+    def test_upgrade_refuses_divergent_history(self):
+        origin, work, exe = self.install()
+        (work / 'LOCAL').write_text('mine\n')
+        self.sh('git', 'add', '.', cwd=work)
+        self.sh('git', 'commit', '-qm', 'local', cwd=work)
+        before = self.sh('git', 'rev-parse', 'HEAD', cwd=work)
+        self.push_change(origin, 'theirs\n')
+        self.assertNotEqual(self.ds('upgrade', exe=exe, ok=False).returncode, 0)
+        self.assertEqual(self.sh('git', 'rev-parse', 'HEAD', cwd=work), before)
+
+    def test_upgrade_all_pushes_to_machines(self):
+        origin, work, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe)
+        self.push_change(origin, 'v3\n')
+        self.ds('upgrade', '--machine', 'all', exe=exe)
+        self.assertEqual((self.rhome / '.local/share/tmux-session-manager/src/CHANGE').read_text(), 'v3\n')
+
+    def test_remote_install_refuses_to_upgrade_itself(self):
+        _, _, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe)
+        renv = dict(self.env, HOME=str(self.rhome), TMUX_TMPDIR=str(self.rsock))
+        r = self.ds('upgrade', exe=self.rhome / '.local/bin/dev-session', env=renv, ok=False)
+        self.assertIn('installed by another machine', r.stderr)
+
+    def test_doctor_warns_about_other_snapshot_services(self):
+        (self.home / '.tmux/plugins/tmux-resurrect').mkdir(parents=True)
+        out = self.ds('doctor').stdout
+        self.assertIn('WARNING: other tmux snapshot', out)
+        self.assertIn('tmux-resurrect', out)
+
+
+class TmuxConfig(Env):
+    def test_config_loads_and_bindings_go_through_dev_session(self):
+        r = self.tmux('-f', str(ROOT / 'config/tmux.conf'), 'new-session', '-d', '-s', 'cfg')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        keys = {l.split()[3]: l for l in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(l.split()) > 3}
+        self.assertIn('dev-session stop', keys['X'])
+        self.assertIn('dev-session %1 --detach', keys['n'])
+        self.assertIn('dev-session stop', keys['h'])
+        self.assertIn('dev-session %1 --detach', keys['h'])
+        self.assertNotIn('send-keys', keys['h'])
+
+    def test_new_session_from_inside_tmux_is_registered(self):
+        self.tmux('new-session', '-d', '-s', 'host')
+        # What Alt+B n runs after the prompt substitutes the name.
+        r = self.tmux('run-shell', '%s %s fromkey --detach' % (sys.executable, BIN))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('fromkey', self.sessions())
+        self.assertEqual(self.record('fromkey')['agent'], 'shell')
+
+
+if __name__ == '__main__':
+    unittest.main()

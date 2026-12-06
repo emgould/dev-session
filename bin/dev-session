@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""dev-session: persistent tmux sessions for shells and coding agents.
+
+  dev-session                      pick a session and attach
+  dev-session NAME [--claude|--grok] [--folder DIR] [--machine M]
+                                   start, attach to, or bring back a session
+  dev-session NAME --wt WT         new session WT in a git worktree beside NAME's folder
+  dev-session list                 every session on every machine
+  dev-session stop NAME [--yes]    close a session (same as Alt+B Shift+X)
+  dev-session machine add NAME HOST [--run-as USER]
+                                   set up SSH, install, and register a machine
+  dev-session machine list         registered machines and whether each is reachable
+  dev-session --set-root DIR [--machine M]
+                                   the machine's project folder (asked for on first use)
+  dev-session doctor               check this machine
+  dev-session upgrade [--machine all|M]
+                                   update from git and push to machines
+"""
+import argparse, concurrent.futures, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, time, uuid
+
+H = pathlib.Path.home()
+C = H / '.config/tmux-session-manager'
+D = pathlib.Path(os.environ.get('DEV_SESSION_DATA', str(H / '.local/share/dev-session')))
+REMOTE_SRC = '.local/share/tmux-session-manager/src'   # relative to the remote user's HOME
+WAITING = '@dev-session-waiting'                       # tmux option on restored agent sessions
+# Note: options/display commands take a pane target, where '=NAME' does not
+# resolve; '=NAME:' is the exact-match form that works for every command.
+SSH_OPTS = ['-o', 'ConnectTimeout=8']
+# SSH commands skip the shell profile that puts Homebrew (tmux, on macOS) and
+# ~/.local/bin (where the agent installers put claude, grok and others) on PATH.
+_path = os.environ.get('PATH', '').split(os.pathsep)
+_extra = (['/opt/homebrew/bin', '/usr/local/bin'] if sys.platform == 'darwin' else []) + [str(H / '.local/bin')]
+os.environ['PATH'] = os.pathsep.join(_path + [b for b in _extra if b not in _path and os.path.isdir(b)])
+
+
+# ---------------------------------------------------------------- helpers
+def run(*args, check=True, capture=False, **kw):
+    return subprocess.run(args, check=check, text=True,
+                          stdout=subprocess.PIPE if capture else None, **kw)
+
+def tmux_ok(*args):
+    return subprocess.run(['tmux', *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+def tmux_out(*args):
+    r = subprocess.run(['tmux', *args], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ''
+
+def exists(n):
+    return tmux_ok('has-session', '-t', '=' + n)
+
+def waiting(n):
+    return tmux_out('show-options', '-t', '=' + n + ':', '-qv', WAITING).strip() == '1'
+
+def attach(n):
+    os.execvp('tmux', ['tmux', 'switch-client' if os.getenv('TMUX') else 'attach-session', '-t', '=' + n])
+
+def valid(n):
+    if not n or not re.fullmatch(r'[A-Za-z0-9_-]+', n):
+        raise SystemExit('Invalid name %r: use letters, digits, _ and -' % n)
+
+def record(n):
+    return D / (n + '.json')
+
+def save(n, v):
+    D.mkdir(parents=True, exist_ok=True)
+    p = record(n); t = p.with_suffix('.tmp'); t.write_text(json.dumps(v, indent=2)); t.replace(p)
+
+def load(n):
+    return json.loads(record(n).read_text()) if record(n).exists() else None
+
+def records():
+    if not D.is_dir(): return {}
+    return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
+
+class Lock:
+    def __enter__(self):
+        D.mkdir(parents=True, exist_ok=True)
+        self.f = (D / '.lock').open('a'); fcntl.flock(self.f, fcntl.LOCK_EX)
+    def __exit__(self, *exc):
+        self.f.close()
+
+def shell_argv():
+    return [os.environ.get('SHELL', '/bin/bash'), '-l']
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+def existing_folder(path):
+    """PATH as an absolute folder on this machine (~ is this machine's home), or None."""
+    root = pathlib.Path(path).expanduser()
+    return root.resolve() if path and root.is_absolute() and root.is_dir() else None
+
+def save_root(root):
+    C.mkdir(parents=True, exist_ok=True)
+    (C / 'dev_root').write_text(str(root) + '\n')
+    return root
+
+def root_folder(ask=False):
+    """The machine's project folder, where new sessions start and --folder is
+    relative to. Asked for (and saved) the first time, when there is a terminal."""
+    saved = C / 'dev_root'
+    if saved.exists(): return pathlib.Path(saved.read_text().strip())
+    if not ask:
+        raise SystemExit('No project folder set on %s. Run: dev-session --set-root DIR' % os.uname().nodename)
+    while True:
+        try: answer = input('Project folder for this machine (full path): ').strip()
+        except (EOFError, KeyboardInterrupt): print(); raise SystemExit('Cancelled; nothing was started.')
+        root = existing_folder(answer)
+        if root: return save_root(root)
+        print('Not an existing folder: %s' % (answer or '(empty)'))
+
+def set_root(path):
+    root = existing_folder(path)
+    if not root:
+        raise SystemExit('Not a folder on %s: %s (give a full path; quote ~ so it means the home folder there)'
+                         % (os.uname().nodename, path))
+    save_root(root)
+    print('Project folder on %s: %s' % (os.uname().nodename, root))
+
+def folder_needs_root(a):
+    return not a.cwd and not (a.folder and pathlib.Path(a.folder).expanduser().is_absolute())
+
+
+# ---------------------------------------------------------------- agents
+def conversation_exists(agent, cid):
+    """True once the agent has saved the conversation, so it can be resumed."""
+    if agent == 'claude':
+        return any((H / '.claude/projects').glob('*/' + cid + '.jsonl'))
+    return any((H / '.grok/sessions').glob('*/' + cid))
+
+def agent_argv(n, v):
+    """Command that starts (or continues) the session's program."""
+    agent, cid = v['agent'], v.get('conversation_id')
+    if agent == 'shell':
+        return shell_argv()
+    if agent not in ('claude', 'grok'):
+        raise SystemExit('Unknown agent ' + agent)
+    if not cid:
+        raise SystemExit('No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID'
+                         % (agent.capitalize(), n, n))
+    # Both agents accept a caller-chosen --session-id, so the ID is known at
+    # launch. A conversation that was never used has nothing to resume; start
+    # it fresh under the same ID.
+    # An ID recorded by hand (set-id) may be a title rather than a UUID; it
+    # always names an existing conversation.
+    if conversation_exists(agent, cid) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', cid):
+        return [agent, '--resume', cid]
+    return [agent, '--name', n, '--session-id', cid] if agent == 'claude' else [agent, '--session-id', cid]
+
+def check_executable(argv):
+    if not shutil.which(argv[0]):
+        raise SystemExit('Executable not found: %s (install it, then run dev-session doctor)' % argv[0])
+
+
+# ---------------------------------------------------------------- sessions
+def fresh_record(agent, cwd):
+    return dict(agent=agent, cwd=str(cwd), conversation_id=str(uuid.uuid4()) if agent != 'shell' else None,
+                started_at=time.time(), enabled=True)
+
+def new_record(n, a):
+    if a.cwd:
+        cwd = pathlib.Path(a.cwd).expanduser()
+    elif folder_needs_root(a):
+        cwd = root_folder() / (a.folder or '')
+    else:
+        cwd = pathlib.Path(a.folder).expanduser()
+    if a.folder and not cwd.is_dir():
+        raise SystemExit('Folder not found: %s' % cwd)
+    return fresh_record('claude' if a.claude else 'grok' if a.grok else 'shell', cwd)
+
+def git(*args, cwd):
+    r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def open_worktree(src, a):
+    """Session a.wt in a git worktree beside src's folder, on branch a.wt, running
+    the same program as src. src itself is left alone."""
+    w = a.wt
+    if load(w) or exists(w):
+        open_session(w, a); return
+    v = load(src)
+    if v: cwd, agent = v['cwd'], v['agent']
+    elif exists(src): cwd, agent = tmux_out('display-message', '-p', '-t', '=' + src + ':', '#{pane_current_path}').strip(), 'shell'
+    else: raise SystemExit('No session named %s on %s' % (src, os.uname().nodename))
+    if a.claude or a.grok: agent = 'claude' if a.claude else 'grok'
+    top = git('rev-parse', '--show-toplevel', cwd=cwd)
+    if not top: raise SystemExit("%s's folder %s is not in a git repository" % (src, cwd))
+    top = pathlib.Path(top)
+    path = top.parent / (top.name + '-wt-' + w)
+    if not path.exists():
+        has_branch = git('show-ref', '--verify', '--quiet', 'refs/heads/' + w, cwd=top) is not None
+        r = subprocess.run(['git', '-C', str(top), 'worktree', 'add', '-q',
+                            *([str(path), w] if has_branch else ['-b', w, str(path), 'HEAD'])],
+                           capture_output=True, text=True)
+        if r.returncode: raise SystemExit('Could not create worktree %s: %s' % (path, r.stderr.strip()))
+    else:
+        common = lambda d: git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=d)
+        if common(path) is None or common(path) != common(top):
+            raise SystemExit('%s exists and is not a worktree of %s' % (path, top))
+    open_session(w, a, fresh_record(agent, path))
+
+def open_session(n, a, fresh=None):
+    """Start, bring back, or just find session n. Returns when it is live.
+    fresh: the record for n if it has to be created (default: from the options)."""
+    v = load(n)
+    wanted = 'claude' if a.claude else 'grok' if a.grok else None
+    if v and wanted and v['agent'] != wanted:
+        raise SystemExit('%s is a %s session; stop it and choose another name' % (n, v['agent']))
+    if exists(n):
+        if v and waiting(n):
+            # Restored after a reboot with a placeholder shell: start the agent now.
+            argv = agent_argv(n, v); check_executable(argv)
+            run('tmux', 'respawn-pane', '-k', '-t', '=' + n + ':', '-c', v['cwd'], shlex.join(argv))
+            run('tmux', 'set-option', '-t', '=' + n + ':', '-u', WAITING)
+            v['enabled'] = True; save(n, v)
+        return
+    if v is None:
+        v = fresh or new_record(n, a)
+    argv = agent_argv(n, v); check_executable(argv)
+    cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
+    run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))
+    v['enabled'] = True; save(n, v)
+
+def stop(n, yes):
+    if not yes and input('Stop %s? [y/N] ' % n).lower() != 'y':
+        return
+    v = load(n)
+    if v: v['enabled'] = False; save(n, v)
+    if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
+
+def restore():
+    """Boot/login hook: rebuild registered sessions as tabs. Agents are never
+    started; their tab shows how to start them."""
+    if tmux_ok('list-sessions'):
+        print('tmux is already running; nothing to restore'); return
+    count = 0
+    for n, v in records().items():
+        if not v.get('enabled') or not re.fullmatch(r'[A-Za-z0-9_-]+', n): continue
+        cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
+        if v['agent'] == 'shell':
+            run('tmux', 'new-session', '-d', '-s', n, '-c', cwd)
+        else:
+            msg = '%s was stopped by a reboot. To start it again run:  dev-session %s' % (v['agent'].capitalize(), n)
+            placeholder = 'printf "%s\\n\\n" ' + shlex.quote(msg) + '; exec "${SHELL:-/bin/sh}" -l'
+            run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, placeholder)
+            run('tmux', 'set-option', '-t', '=' + n + ':', WAITING, '1')
+        count += 1
+    print('Restored %d session(s); agents were not started.' % count)
+
+def local_sessions():
+    live = set(tmux_out('list-sessions', '-F', '#{session_name}').split())
+    rows = []
+    for n, v in records().items():
+        if not v.get('enabled'): continue
+        state = ('waiting' if waiting(n) else 'running') if n in live else 'offline'
+        rows.append(dict(name=n, agent=v['agent'], state=state, cwd=v['cwd']))
+    for n in sorted(live - {r['name'] for r in rows}):
+        rows.append(dict(name=n, agent='-', state='running',
+                         cwd=tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()))
+    return rows
+
+
+# ---------------------------------------------------------------- machines
+def machines():
+    p = C / 'machines.json'
+    return json.loads(p.read_text()) if p.exists() else {}
+
+def save_machines(m):
+    C.mkdir(parents=True, exist_ok=True)
+    p = C / 'machines.json'; t = p.with_suffix('.tmp')
+    t.write_text(json.dumps(m, indent=2)); t.chmod(0o600); t.replace(p)
+
+def as_user(m, cmd):
+    return 'sudo -H -u %s -- %s' % (shlex.quote(m['run_as']), cmd) if m.get('run_as') else cmd
+
+def remote_command(m, argv):
+    """Shell command string that runs dev-session ARGV on machine m."""
+    if m.get('executable'):
+        cmd = shlex.join([m['executable'], *argv])
+    else:
+        cmd = shlex.join(['sh', '-lc', 'exec "$HOME/.local/bin/dev-session" "$@"', 'dev-session', *argv])
+    return as_user(m, cmd)
+
+def source_dir():
+    p = C / 'source'
+    if not p.exists(): raise SystemExit('Installation source unknown; rerun setup.sh from the repository')
+    return pathlib.Path(p.read_text().strip())
+
+def install_remote(name, m):
+    """Copy the committed source to the machine and run its setup.sh."""
+    src = source_dir()
+    if not (src / '.git').exists():
+        raise SystemExit('This machine was installed by another machine; run machine/upgrade commands there')
+    if run('git', '-C', str(src), 'status', '--porcelain', capture=True).stdout.strip():
+        print('Note: uncommitted changes in %s are not sent; only the committed HEAD is installed.' % src)
+    archive = subprocess.run(['git', '-C', str(src), 'archive', '--format=tar', 'HEAD'], check=True, capture_output=True).stdout
+    upload = 'f=$(mktemp /tmp/dev-session.XXXXXX) && cat > "$f" && chmod 644 "$f" && printf %s "$f"'
+    r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], upload], input=archive, capture_output=True)
+    if r.returncode: raise SystemExit('Upload to %s failed: %s' % (name, r.stderr.decode().strip()))
+    tarball = r.stdout.decode().strip()
+    script = 'set -e; d="$HOME/%s"; rm -rf "$d"; mkdir -p "$d"; tar -x -C "$d" -f "$1"; bash "$d/setup.sh"' % REMOTE_SRC
+    try:
+        run('ssh', *SSH_OPTS, '-t', m['host'], as_user(m, shlex.join(['sh', '-c', script, 'install', tarball])))
+    finally:
+        subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], 'rm -f ' + shlex.quote(tarball)], capture_output=True)
+
+def remote_sessions(ms):
+    """{machine name: its session rows, or None if unreachable}, asking every machine at once."""
+    def ask(m):
+        try:
+            r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], remote_command(m, ['list', '--json'])],
+                               capture_output=True, text=True, timeout=20)
+            return json.loads(r.stdout) if r.returncode == 0 else None
+        except (subprocess.TimeoutExpired, ValueError):
+            return None
+    if not ms: return {}
+    with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
+        return dict(zip(ms, ex.map(ask, ms.values())))
+
+def forward(m, extra=()):
+    """Run this same dev-session command on machine m, in this terminal."""
+    argv, skip = [], False
+    for x in sys.argv[1:]:
+        if skip: skip = False; continue
+        if x == '--machine': skip = True; continue
+        if x.startswith('--machine='): continue
+        argv.append(x)
+    os.execvp('ssh', ['ssh', *SSH_OPTS, '-t', m['host'], remote_command(m, argv + list(extra))])
+
+def pick(title, options):
+    """Arrow-key menu on the terminal. options: [(label, selectable)].
+    Returns the chosen index, or None if cancelled (Esc, q, Ctrl+C)."""
+    fd, out = sys.stdin.fileno(), sys.stdout
+    sel = next(i for i, (_, ok) in enumerate(options) if ok)
+    def draw(again):
+        if again: out.write('\x1b[%dA' % len(options))
+        for i, (label, ok) in enumerate(options):
+            style = '\x1b[7m' if i == sel else '' if ok else '\x1b[2m'
+            out.write('\r\x1b[2K%s%s%s\x1b[0m\n' % (style, '> ' if i == sel else '  ', label))
+        out.flush()
+    def move(step):
+        nonlocal sel
+        i = sel + step
+        while 0 <= i < len(options):
+            if options[i][1]: sel = i; return
+            i += step
+    old = termios.tcgetattr(fd)
+    out.write(title + '  (arrows to move, Enter to choose, Esc to cancel)\n\x1b[?25l')
+    try:
+        raw = termios.tcgetattr(fd)
+        raw[3] &= ~(termios.ICANON | termios.ECHO)
+        raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+        draw(False)
+        while True:
+            k = os.read(fd, 1)
+            if k == b'\x1b' and select.select([fd], [], [], 0.05)[0]:
+                k += os.read(fd, 8)                       # rest of an arrow-key sequence
+            if k in (b'\x1b[A', b'\x1bOA', b'k'): move(-1)
+            elif k in (b'\x1b[B', b'\x1bOB', b'j'): move(1)
+            elif k in (b'\r', b'\n'): return sel
+            elif k in (b'\x1b', b'q', b'\x03'): return None
+            else: continue
+            draw(True)
+    except KeyboardInterrupt:
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write('\x1b[?25h'); out.flush()
+
+def choose_machine(n):
+    """`dev-session NAME` typed in a terminal without --machine: open NAME on the
+    machine that already runs it, or ask where to start it if it is new, whatever runs in it.
+    Returns when the session should be opened on this machine."""
+    ms = machines()
+    if not ms or load(n) or exists(n): return
+    found = remote_sessions(ms)
+    where = [k for k, rows in found.items() if rows and any(r.get('name') == n for r in rows)]
+    stay = ['--machine', 'local']                         # the other machine must not ask again
+    if len(where) == 1: forward(ms[where[0]], stay)
+    names = where or list(ms)
+    width = max(len(k) for k in names)
+    options = [] if where else [('local (this %s)' % ('Mac' if sys.platform == 'darwin' else 'machine'), True)]
+    options += [('%-*s  %s%s' % (width, k, ms[k]['host'], '' if found[k] is not None else '  (unreachable)'),
+                 found[k] is not None) for k in names]
+    title = ('"%s" runs on several machines. Open which one?' % n) if where else 'Start "%s" on which machine?' % n
+    i = pick(title, options)
+    if i is None: raise SystemExit('Cancelled; nothing was started.')
+    if not where:
+        if i == 0: return
+        i -= 1
+    forward(ms[names[i]], stay)
+
+def ssh_works(host):
+    return subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', host, 'true'], capture_output=True).returncode == 0
+
+def machine_add(name, host, run_as):
+    valid(name)
+    if name in ('local', 'all'): raise SystemExit('"%s" is reserved' % name)
+    if not host or host.startswith('-'): raise SystemExit('Invalid host %r' % host)
+    if not ssh_works(host):
+        print('Key-based SSH to %s is not set up; setting it up now.' % host)
+        if not list((H / '.ssh').glob('id_*.pub')):
+            print('Creating an SSH key (you may set a passphrase).')
+            (H / '.ssh').mkdir(mode=0o700, exist_ok=True)
+            run('ssh-keygen', '-t', 'ed25519', '-f', str(H / '.ssh/id_ed25519'))
+        print('Copying your key to %s (enter its password once).' % host)
+        run('ssh-copy-id', host)
+        if not ssh_works(host): raise SystemExit('SSH to %s still fails; check the host and try: ssh %s' % (host, host))
+    m = dict(host=host)
+    if run_as: m['run_as'] = run_as
+    all_m = machines(); all_m[name] = m; save_machines(all_m)
+    print('Installing dev-session on %s...' % name, flush=True)
+    install_remote(name, m)
+    print('Machine %s ready. Try: dev-session list' % name)
+
+
+def machine_list():
+    ms = machines()
+    if not ms:
+        print('No machines. Add one with: dev-session machine add NAME HOST [--run-as USER]'); return
+    with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
+        ok = list(ex.map(lambda m: ssh_works(m['host']), ms.values()))
+    rows = [dict(name=n, host=m['host'], run_as=m.get('run_as', '-'), state='reachable' if r else 'unreachable')
+            for (n, m), r in zip(ms.items(), ok)]
+    cols = ['name', 'host', 'run_as', 'state']
+    width = {c: max(len(c), *(len(r[c]) for r in rows)) for c in cols}
+    print('  '.join(c.upper().replace('_', '-').ljust(width[c]) for c in cols).rstrip())
+    for r in rows:
+        print('  '.join(r[c].ljust(width[c]) for c in cols).rstrip())
+
+
+# ---------------------------------------------------------------- commands
+def cmd_list(as_json):
+    rows = [dict(r, machine='local') for r in local_sessions()]
+    if as_json:
+        print(json.dumps(rows)); return
+    for mname, remote in remote_sessions(machines()).items():
+        if remote is None:
+            rows.append(dict(machine=mname, name='-', agent='-', state='unreachable', cwd=''))
+        else:
+            rows += [dict(x, machine=mname) for x in remote]
+    if not rows:
+        print('No sessions. Start one with: dev-session NAME'); return
+    cols = ['machine', 'name', 'agent', 'state', 'cwd']
+    width = {c: max(len(c), *(len(str(r[c])) for r in rows)) for c in cols}
+    print('  '.join(c.upper().ljust(width[c]) for c in cols).rstrip())
+    for r in rows:
+        print('  '.join(str(r[c]).ljust(width[c]) for c in cols).rstrip())
+
+def other_snapshot_services():
+    # Report (never modify) other tmux snapshot/restore mechanisms, such as
+    # existing Olares services, tmux-resurrect/continuum, launchd or cron jobs.
+    found = [str(d) for d in (H / '.tmux/plugins/tmux-resurrect', H / '.tmux/plugins/tmux-continuum',
+                              H / '.tmux/resurrect', H / '.local/share/tmux/resurrect') if d.exists()]
+    for d in [H / '.config/systemd/user', H / 'Library/LaunchAgents', pathlib.Path('/etc/systemd/system'),
+              pathlib.Path('/lib/systemd/system'), pathlib.Path('/usr/lib/systemd/system'),
+              pathlib.Path('/Library/LaunchAgents'), pathlib.Path('/Library/LaunchDaemons')]:
+        try: entries = list(d.iterdir())
+        except OSError: continue
+        found += [str(f) for f in entries if 'tmux' in f.name.lower()
+                  and not f.name.startswith(('tmux-session-manager-', 'com.tmux-session-manager.'))]
+    if shutil.which('crontab'):
+        r = subprocess.run(['crontab', '-l'], capture_output=True, text=True)
+        found += ['crontab: ' + x for x in r.stdout.splitlines()
+                  if 'tmux' in x and not x.lstrip().startswith('#') and 'dev-session' not in x]
+    return found
+
+def cmd_doctor(snapshots_only):
+    if not snapshots_only:
+        for x in ['tmux', 'git', 'ssh', 'claude', 'grok']:
+            print('%-7s %s' % (x, shutil.which(x) or 'not found'))
+    other = other_snapshot_services()
+    if other:
+        print('WARNING: other tmux snapshot/restore services found. They are not migrated or changed;')
+        print('disable them yourself if they conflict with the dev-session restore hook:')
+        for x in other: print('  ' + x)
+
+def cmd_upgrade(target):
+    src = source_dir()
+    if target in ('local', 'all'):
+        if not (src / '.git').exists():
+            raise SystemExit('This machine was installed by another machine; run upgrade there')
+        run('git', '-C', str(src), 'pull', '--ff-only')
+        run('bash', str(src / 'setup.sh'))
+    m = machines()
+    names = list(m) if target == 'all' else [] if target == 'local' else [target]
+    for name in names:
+        if name not in m: raise SystemExit('Unknown machine: ' + name)
+        print('--- upgrading %s ---' % name, flush=True)
+        install_remote(name, m[name])
+
+def main():
+    p = argparse.ArgumentParser(prog='dev-session', usage='%(prog)s [command] [options]',
+                                description='\n'.join(__doc__.split('\n')[2:]),
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('command', nargs='?', help=argparse.SUPPRESS)
+    p.add_argument('args', nargs='*', help=argparse.SUPPRESS)
+    agent = p.add_mutually_exclusive_group()
+    agent.add_argument('--claude', action='store_true', help='run Claude Code')
+    agent.add_argument('--grok', action='store_true', help='run Grok')
+    p.add_argument('--folder', metavar='DIR', help="start a new session in DIR: relative to the machine's project "
+                   'folder, or a full path')
+    p.add_argument('--wt', metavar='WT', help="new session WT in a git worktree (branch WT) beside NAME's folder")
+    p.add_argument('--machine', metavar='M', help='run on a registered machine (default: where NAME already '
+                   'runs; a new session asks)')
+    p.add_argument('--yes', action='store_true', help='do not ask for confirmation')
+    p.add_argument('--run-as', metavar='USER', help='machine add: account that owns the sessions')
+    p.add_argument('--set-root', metavar='DIR', help="set the machine's project folder (this one, or --machine M)")
+    # Hidden: plumbing and rare cases.
+    p.add_argument('--cwd', help=argparse.SUPPRESS)
+    p.add_argument('--id', help=argparse.SUPPRESS)
+    p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
+    a = p.parse_args()
+    cmd, args = a.command, a.args
+
+    if cmd == 'machine':
+        if args == ['list']:
+            machine_list(); return
+        if len(args) != 3 or args[0] != 'add':
+            p.error('usage: dev-session machine add NAME HOST [--run-as USER] | dev-session machine list')
+        machine_add(args[1], args[2], a.run_as); return
+    if cmd == 'upgrade':
+        cmd_upgrade(a.machine or 'local'); return
+    if cmd == 'list' and a.machine in (None, 'local'):
+        cmd_list(a.json); return
+
+    if a.machine not in (None, 'local'):
+        m = machines().get(a.machine)
+        if not m: raise SystemExit('Unknown machine: %s (add it with: dev-session machine add)' % a.machine)
+        forward(m)
+
+    if a.set_root is not None:
+        if cmd: p.error('use --set-root on its own, optionally with --machine')
+        set_root(a.set_root); return
+    if cmd is None:
+        if os.getenv('TMUX'): os.execvp('tmux', ['tmux', 'choose-tree', '-s'])
+        if not tmux_ok('list-sessions'): cmd_list(False); return
+        os.execvp('tmux', ['tmux', 'attach-session', ';', 'choose-tree', '-s'])
+    if cmd == 'doctor':
+        cmd_doctor(a.snapshots_only); return
+    if cmd == 'restore':
+        with Lock(): restore()
+        return
+    if cmd == 'stop':
+        if len(args) != 1: p.error('usage: dev-session stop NAME [--yes]')
+        valid(args[0])
+        with Lock(): stop(args[0], a.yes)
+        return
+    if cmd == 'set-id':
+        if len(args) != 1 or not a.id: p.error('usage: dev-session set-id NAME --id ID')
+        with Lock():
+            v = load(args[0])
+            if not v: raise SystemExit('Not a registered session: ' + args[0])
+            v['conversation_id'] = a.id; save(args[0], v)
+        return
+    if cmd == 'adopt':
+        if len(args) != 1: p.error('usage: dev-session adopt NAME [--claude|--grok] [--id ID]')
+        n = args[0]; valid(n)
+        with Lock():
+            if not exists(n): raise SystemExit('Session not running: ' + n)
+            if load(n): raise SystemExit('Already registered: ' + n)
+            cwd = tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()
+            save(n, dict(agent='claude' if a.claude else 'grok' if a.grok else 'shell', cwd=cwd,
+                         conversation_id=a.id, started_at=time.time(), enabled=True))
+        return
+    if args: p.error('unexpected arguments: ' + ' '.join(args))
+    n = cmd; valid(n)
+    if a.wt is not None:
+        valid(a.wt)
+        if a.machine is None and not (load(n) or exists(n)):
+            ms = machines()
+            where = [k for k, rows in remote_sessions(ms).items() if rows and any(r.get('name') == n for r in rows)]
+            if not where: raise SystemExit('No session named %s on any machine' % n)
+            if len(where) > 1: raise SystemExit('%s runs on %s; add --machine' % (n, ', '.join(where)))
+            forward(ms[where[0]], ['--machine', 'local'])
+        with Lock(): open_worktree(n, a)
+        n = a.wt
+    else:
+        if a.machine is None and not a.detach and interactive():
+            choose_machine(n)
+        if folder_needs_root(a) and not load(n) and not exists(n):
+            root_folder(ask=interactive())        # ask before taking the lock
+        with Lock(): open_session(n, a)
+    if a.detach: print('Session %s running' % n); return
+    attach(n)
+
+if __name__ == '__main__':
+    main()

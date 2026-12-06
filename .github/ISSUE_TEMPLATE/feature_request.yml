@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest a new command, option or agent.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Agreeing on the design here first saves rework. For a new agent (Codex, Gemini, …) see "Adding an agent" in CONTRIBUTING.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: How it would work from the user's side, e.g. the command you'd type and what happens.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to implement this myself

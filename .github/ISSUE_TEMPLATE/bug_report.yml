@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in dev-session doesn't work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please remove anything private (hostnames, user names, paths) from what you paste.
+  - type: textarea
+    id: ran
+    attributes:
+      label: What you ran
+      description: The exact command, or the keys you pressed.
+      placeholder: dev-session api --claude --folder api --machine homeserver
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Include the full output or error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: dev-session doctor
+      description: Output of `dev-session doctor` on the machine where it went wrong.
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it ran
+      options:
+        - This machine
+        - Another machine (--machine, or found automatically)
+        - Inside Claude Code or Grok (/dev-session or /ds)
+        - After a reboot (restore)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: OS and version, tmux version (`tmux -V`), Python version (`python3 -V`).
+      placeholder: macOS 15.2, tmux 3.5a, Python 3.12
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: How often it happens, what you already tried, related setup (Tailscale, --run-as, …).

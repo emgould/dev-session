@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/emgould/dev-session/discussions
+    about: Ask how to do something, or float an idea before it becomes a feature request.
+  - name: Security problem
+    url: https://github.com/emgould/dev-session/security/advisories/new
+    about: Report a vulnerability privately. Please don't open a public issue for it.

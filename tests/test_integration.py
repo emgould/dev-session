@@ -420,6 +420,11 @@ class UsageErrors(Env):
         self.assertEqual(self.sessions(), {'codex-memory', 'codex-memry'})
         self.ds('codex-memory', '--detach')                                   # existing names never ask
 
+    def test_variations_of_a_name_are_not_typos(self):
+        names = ('worker', 'worker2', 'worker3', 'worker-ui')
+        for name in names: self.ds(name, '--detach')
+        self.assertEqual(self.sessions(), set(names))
+
     def test_runtime_errors_suggest_what_exists(self):
         self.repo('api')
         self.ds('api', '--folder', 'api', '--detach')
@@ -825,17 +830,18 @@ class TmuxConfig(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         self.assertIn('dev-session stop', keys['X'])
-        self.assertIn('dev-session %1 --detach', keys['n'])
+        self.assertIn('dev-session %1 --new --detach', keys['n'])
         self.assertIn('dev-session stop', keys['h'])
-        self.assertIn('dev-session %1 --detach', keys['h'])
+        self.assertIn('dev-session %1 --new --detach', keys['h'])
         self.assertNotIn('send-keys', keys['h'])
 
     def test_new_session_from_inside_tmux_is_registered(self):
         self.tmux('new-session', '-d', '-s', 'host')
         # What Alt+B n runs after the prompt substitutes the name.
-        r = self.tmux('run-shell', '%s %s fromkey --detach' % (sys.executable, BIN))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('fromkey', self.sessions())
+        for name in ('fromkey', 'fromkez', 'lst'):             # close names are not typos here
+            r = self.tmux('run-shell', '%s %s %s --new --detach' % (sys.executable, BIN, name))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(name, self.sessions())
         self.assertEqual(self.record('fromkey')['agent'], 'shell')
 
 

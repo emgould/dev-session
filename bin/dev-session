@@ -102,12 +102,17 @@ def no_session(n, where, wt=None):
                 'dev-session %s --wt --folder DIR' % (wt, wt))
     return msg
 
+def variant(n, existing):
+    """n is a deliberate variation of an existing name: api2 or api-test beside api, api3 beside api2."""
+    return n.startswith(existing) or re.sub(r'\d+', '#', n) == re.sub(r'\d+', '#', existing)
+
 def check_new_name(n, a, where):
     """A plain `dev-session NAME` for a session that doesn't exist yet: refuse it
     if NAME looks like a mistyped command or session, rather than start a new session."""
-    if a.claude or a.grok or a.folder or a.cwd or a.wt is not None or a.id: return
+    if a.new or a.claude or a.grok or a.folder or a.cwd or a.wt is not None or a.id: return
     # Stricter than the hints on failed commands: this blocks a name the user may really want.
-    cmds, hits = similar(n, COMMANDS, 0.75), similar(n, [k for k, _ in where], 0.75)
+    cmds = similar(n, COMMANDS, 0.75)
+    hits = [] if any(variant(n, k) for k, _ in where) else similar(n, [k for k, _ in where], 0.75)
     if not cmds and not hits: return
     at = dict(where)
     lines = ['%s is not a command, and there is no session named %s.' % (n, n) if cmds
@@ -631,6 +636,7 @@ def main():
     p.add_argument('--cwd', help=argparse.SUPPRESS)
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Alt+B n: NAME is not a typo
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()

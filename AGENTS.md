@@ -56,7 +56,7 @@ Then run a quick test and clean up: `dev-session hello --detach`, then `dev-sess
 4. Run `dev-session list`. The machine must not show as `unreachable`.
 
 **5. Hand over.** Tell the user:
-- **Open a session:** `dev-session NAME --claude --folder PROJECT` from any terminal. The first session on each machine asks for the folder that holds their projects (e.g. `~/dev`); `--folder` is relative to it. `dev-session NAME --wt WT` opens a second agent in a Git worktree of NAME's project. With other machines added, a new session asks which machine to start on (arrow keys, Enter), and an existing session opens on the machine that runs it.
+- **Open a session:** `dev-session NAME --claude --folder PROJECT` from any terminal. The first session on each machine asks for the folder that holds their projects (e.g. `~/dev`); `--folder` is relative to it. `dev-session NAME --wt WT` opens a second agent in a Git worktree of NAME's project; `dev-session NAME --claude --wt --folder PROJECT` opens one in a worktree of a project folder. With other machines added, a new session asks which machine to start on (arrow keys, Enter), and an existing session opens on the machine that runs it.
 - **Shortcuts:** Option+B then `h` lists them. Option+B then `d` detaches.
 - **From inside an agent:** in Claude Code or Grok running in a session, `/ds` picks or starts a session on that machine and switches to it. `/ds sessions` lists every session on every machine; `/ds machine-list` lists the machines.
 - **After a reboot:** sessions come back as tabs. Run `dev-session NAME` to restart an agent; it continues its conversation.

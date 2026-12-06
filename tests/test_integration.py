@@ -350,6 +350,91 @@ class Worktrees(Env):
         self.assertIn('not in a git repository', self.ds('plain', '--wt', 'x', '--detach', ok=False).stderr)
         self.assertEqual(self.sessions(), {'plain'})
 
+    def test_wt_without_name_uses_session_name_and_folder(self):
+        self.repo('api')
+        r = self.ds('codex', '--wt', '--folder', 'api', '--claude', '--detach')
+        self.assertEqual(r.stdout.strip(), 'Session codex running')
+        wt = self.dev / 'api-wt-codex'
+        self.assertEqual(self.sh('git', '-C', str(wt), 'branch', '--show-current'), 'codex')
+        v = self.record('codex')
+        self.assertEqual((v['agent'], v['cwd']), ('claude', str(wt)))
+        self.assertEqual(self.sessions(), {'codex'})
+        self.ds('codex', '--wt', '--folder', 'api', '--detach')          # again: just opens it
+        self.assertEqual(self.sessions(), {'codex'})
+        self.ds('codex', '--wt', 'codex', '--folder', 'api', '--detach')  # its own name means the same
+        self.assertEqual(self.sessions(), {'codex'})
+
+    def test_wt_other_name_with_folder_is_explained(self):
+        self.repo('api')
+        r = self.ds('codex', '--wt', 'other', '--folder', 'api', '--detach', ok=False)
+        self.assertIn('dev-session other --wt --folder api', r.stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_wt_without_name_needs_folder_and_git(self):
+        r = self.ds('codex', '--wt', '--detach', ok=False)
+        self.assertIn('--wt without a name needs --folder', r.stderr)
+        self.assertIn('dev-session web-test --wt --folder api', r.stderr)   # an example to copy
+        (self.dev / 'plain').mkdir()
+        r = self.ds('codex', '--wt', '--folder', 'plain', '--detach', ok=False)
+        self.assertIn('not in a git repository', r.stderr)
+        self.assertEqual(self.sessions(), set())
+
+
+class UsageErrors(Env):
+    def test_misspelled_option_suggests_the_right_one(self):
+        r = self.ds('api', '-wt', ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('Did you mean --wt instead of -wt?', r.stderr)
+        r = self.ds('api', '--clude', ok=False)
+        self.assertIn('Did you mean --claude instead of --clude?', r.stderr)
+
+    def test_errors_show_an_example_and_the_commands(self):
+        r = self.ds('api', '--folder', ok=False)
+        self.assertIn('expected one argument', r.stderr)
+        self.assertIn('dev-session api --claude --folder api', r.stderr)
+        r = self.ds('api', 'extra', ok=False)                  # nothing specific to show: the commands
+        self.assertIn('Usage:', r.stderr)
+        self.assertIn('  dev-session machine list', r.stderr)
+        self.assertIn('Choose one agent', self.ds('api', '--claude', '--grok', ok=False).stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_errors_with_examples_skip_the_command_list(self):
+        r = self.ds('api', '-wt', ok=False)
+        self.assertNotIn('Usage:', r.stderr)
+        self.assertIn('dev-session --help', r.stderr)
+
+    def test_mistyped_command_does_not_start_a_session(self):
+        r = self.ds('lst', '--detach', ok=False)
+        self.assertIn('Did you mean: dev-session list', r.stderr)
+        self.assertIn('add --claude, --grok or --folder', r.stderr)
+        self.assertIn('Did you mean: dev-session stop api?', self.ds('stpo', 'api', ok=False).stderr)
+        self.assertIn('options start with --', self.ds('api', 'extra', ok=False).stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_mistyped_session_does_not_start_a_session(self):
+        self.ds('codex-memory', '--detach')
+        r = self.ds('codex-memry', '--detach', ok=False)
+        self.assertIn('Did you mean: dev-session codex-memory', r.stderr)
+        self.assertEqual(self.sessions(), {'codex-memory'})
+        self.ds('codex-memry', '--folder', '.', '--detach')                  # explicit: start it anyway
+        self.assertEqual(self.sessions(), {'codex-memory', 'codex-memry'})
+        self.ds('codex-memory', '--detach')                                   # existing names never ask
+
+    def test_runtime_errors_suggest_what_exists(self):
+        self.repo('api')
+        self.ds('api', '--folder', 'api', '--detach')
+        r = self.ds('web', '--folder', 'apy', '--detach', ok=False)
+        self.assertIn('Folder not found', r.stderr)
+        self.assertIn('Did you mean %s?' % (self.dev / 'api'), r.stderr)
+        r = self.ds('apj', '--wt', 'web', '--detach', ok=False)
+        self.assertIn('Did you mean api', r.stderr)
+        self.assertIn('dev-session web --wt --folder DIR', r.stderr)
+        r = self.ds('stop', 'apj', '--yes', ok=False)
+        self.assertIn('Did you mean api', r.stderr)
+        self.assertIn('Did you mean api?', self.ds('set-id', 'apj', '--id', 'x', ok=False).stderr)
+        self.assertIn('No machines are registered', self.ds('api', '--machine', 'box', ok=False).stderr)
+        self.assertEqual(self.sessions(), {'api'})
+
 
     def test_slash_command_contract(self):
         # skills/dev-session/SKILL.md runs these and switches to the name it prints
@@ -457,7 +542,8 @@ class Machines(Env):
         self.assertRegex(out, r'NAME\s+HOST\s+RUN-AS\s+STATE')
         self.assertRegex(out, r'box\s+user@box\s+-\s+reachable')
         self.assertRegex(out, r'gone\s+unreachable\s+root\s+unreachable')
-        self.assertIn('usage', self.ds('machine', 'lst', ok=False).stderr)
+        self.assertIn("Did you mean 'machine list'?", self.ds('machine', 'lst', ok=False).stderr)
+        self.assertIn('machine add needs a name and a host', self.ds('machine', 'add', 'x', ok=False).stderr)
 
 
 class MachineHelpers(Env):
@@ -553,6 +639,21 @@ class MachinePicker(MachineHelpers):
         self.assertNotIn('there', self.sessions())
         self.assertEqual(self.sessions(sock=self.rsock), {'there'})
 
+    def test_mistyped_remote_session_is_caught(self):
+        self.machines(box='user@box')
+        self.ds('etl-job', '--detach', '--machine', 'box')
+        p, _master, screen = self.start_tty('etl-jbo')
+        self.assertNotEqual(p.wait(timeout=30), 0)
+        self.assertIn('Did you mean: dev-session etl-job', screen())
+        self.assertIn('(on box)', screen())
+        self.assertNotIn('on which machine', screen())
+        self.assertEqual(self.sessions(), set())
+
+    def test_unknown_machine_suggests_registered_ones(self):
+        self.machines(box='user@box')
+        r = self.ds('api', '--machine', 'bx', ok=False)
+        self.assertIn('Did you mean box?', r.stderr)
+
     def test_new_shell_session_also_asks(self):
         self.machines(box='user@box')
         _p, master, screen = self.start_tty('plain')
@@ -627,6 +728,14 @@ class AgentPathAndProjectRoot(MachineHelpers):
         self.ds('api', '--wt', 'web-test', '--detach')
         self.assertEqual(self.sessions(sock=self.rsock), {'api', 'web-test'})
         self.assertTrue((self.rhome / 'dev/api-wt-web-test').is_dir())
+        self.assertEqual(self.sessions(), set())
+
+    def test_wt_without_name_on_another_machine(self):
+        self.machines(box='user@box')
+        self.repo('api', base=self.rhome / 'dev')
+        self.ds('codex', '--wt', '--folder', 'api', '--claude', '--detach', '--machine', 'box')
+        self.assertEqual(self.sessions(sock=self.rsock), {'codex'})
+        self.assertTrue((self.rhome / 'dev/api-wt-codex').is_dir())
         self.assertEqual(self.sessions(), set())
 
 

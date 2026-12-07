@@ -9,7 +9,8 @@
                                    new session NAME in a git worktree (branch NAME) of the
                                    project you are in, or of DIR
   dev-session list                 every session on every machine
-  dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X)
+  dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
+  dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
   dev-session machine list         registered machines and whether each is reachable
@@ -76,7 +77,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -354,6 +355,27 @@ def stop(n, yes):
     if v: v['enabled'] = False; save(n, v)
     if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
     arrange_tabs()
+
+def rm(n, yes):
+    """Close session n and forget it. Its folder and the agent's conversation are left alone."""
+    v, live = load(n), exists(n)
+    if not v and not live:
+        # Stopped sessions can be removed too, so suggest them as well.
+        raise SystemExit(no_session(n, [(k, None) for k in sorted({*local_names(), *records()})])
+                         + ' If it is on another machine, add --machine M.')
+    if not yes:
+        try: answer = input('Remove %s? %s[y/N] ' % (n, 'It is running and will be closed. ' if live else ''))
+        except EOFError: raise SystemExit('\nNot removed. To remove it without being asked, add --yes.') from None
+        if answer.lower() != 'y': return
+    with Lock():
+        v, live = load(n), exists(n)                 # it may have changed while asking
+        cwd = v['cwd'] if v else tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()
+        record(n).unlink(missing_ok=True)
+        # Before closing it: this may be running inside it.
+        print('Removed session %s%s.' % (n, ' and closed it' if live else '')
+              + (' Its folder was kept: %s' % cwd if cwd and os.path.isdir(cwd) else ''), flush=True)
+        if live: run('tmux', 'kill-session', '-t', '=' + n)
+        arrange_tabs()
 
 def restore():
     """Boot/login hook: rebuild registered sessions as tabs. Agents are never
@@ -927,6 +949,9 @@ def main():
         valid(args[0])
         with Lock(): stop(args[0], a.yes)
         return
+    if cmd == 'rm':
+        if len(args) != 1: p.error('rm needs one session name: dev-session rm NAME [--yes]')
+        valid(args[0]); rm(args[0], a.yes); return
     if cmd == 'set-id':
         if len(args) != 1 or not a.id: p.error('set-id needs a session name and --id: dev-session set-id NAME --id ID')
         with Lock():
@@ -945,7 +970,7 @@ def main():
                          conversation_id=a.id, started_at=time.time(), enabled=True))
         return
     if args:
-        cmds = similar(cmd, COMMANDS)
+        cmds = ['rm'] if cmd in ('remove', 'delete') else similar(cmd, COMMANDS)
         if cmds:
             p.error('%s is not a command. Did you mean: %s?'
                     % (cmd, ' or '.join('dev-session %s %s' % (c, ' '.join(args)) for c in cmds)))

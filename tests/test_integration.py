@@ -266,6 +266,56 @@ class Sessions(Env):
         self.assertIn('Already registered', self.ds('adopt', 'legacy', ok=False).stderr)
 
 
+class Remove(Env):
+    def order(self): return (self.data / 'tab_order').read_text().split()
+
+    def test_rm_running_session_starts_fresh_and_keeps_files(self):
+        self.ds('agent', '--claude', '--detach'); self.ds('other', '--detach')
+        cid = self.record('agent')['conversation_id']; self.wait_log('claude', 1); self.transcript(cid)
+        work = self.dev / 'agent'; (work / 'file').touch()
+        out = self.ds('rm', 'agent', '--yes').stdout
+        self.assertIn('Removed session agent and closed it', out); self.assertIn(str(work), out)
+        self.assertEqual(self.sessions(), {'other'}); self.assertEqual(self.order(), ['other'])
+        self.assertFalse((self.data / 'agent.json').exists())
+        self.assertTrue((work / 'file').exists())
+        self.assertTrue((self.home / '.claude/projects/p' / (cid + '.jsonl')).exists())
+        self.ds('agent', '--grok', '--folder', 'elsewhere', '--detach')       # nothing of the old one is left
+        v = self.record('agent'); self.assertEqual((v['agent'], v['cwd']), ('grok', str(self.dev / 'elsewhere')))
+        self.assertNotEqual(v['conversation_id'], cid); self.assertEqual(self.order(), ['other', 'agent'])
+
+    def test_rm_stopped_offline_and_unregistered(self):
+        self.ds('stopped', '--detach'); self.ds('stop', 'stopped', '--yes')
+        self.ds('offline', '--detach'); self.kill_server()
+        self.tmux('new-session', '-d', '-s', 'plain'); self.tmux('new-session', '-d', '-s', 'plain2')
+        for name in ('stopped', 'offline', 'plain'):
+            self.assertIn('Removed session %s' % name, self.ds('rm', name, '--yes').stdout)
+        self.assertEqual(self.sessions(), {'plain2'}); self.assertEqual(list(self.data.glob('*.json')), [])
+        self.assertEqual(self.order(), ['plain2'])
+
+    def test_rm_keeps_worktree_and_branch(self):
+        api = self.repo('api'); self.ds('web', '--wt', '--folder', 'api', '--detach'); self.ds('rm', 'web', '--yes')
+        self.assertTrue((self.dev / 'api-wt-web/README').exists())
+        self.assertIn('web', self.sh('git', 'branch', '--format=%(refname:short)', cwd=api).split())
+
+    def test_rm_asks_first(self):
+        self.ds('api', '--detach')
+        def answer(text):
+            return subprocess.run([sys.executable, str(BIN), 'rm', 'api'], env=self.env, cwd=self.home, input=text, capture_output=True, text=True)
+        self.assertIn('It is running and will be closed', answer('n\n').stdout)
+        r = answer(''); self.assertNotEqual(r.returncode, 0); self.assertIn('add --yes', r.stderr)
+        self.assertEqual(self.sessions(), {'api'}); self.assertTrue((self.data / 'api.json').exists())
+        self.assertEqual(answer('y\n').returncode, 0)
+        self.assertEqual(self.sessions(), set()); self.assertFalse((self.data / 'api.json').exists())
+
+    def test_rm_mistakes(self):
+        self.ds('worker', '--detach'); self.ds('stop', 'worker', '--yes')
+        self.assertIn('Did you mean worker?', self.ds('rm', 'wroker', '--yes', ok=False).stderr)
+        self.assertIn('rm needs one session name', self.ds('rm', ok=False).stderr)
+        self.assertIn('Invalid name', self.ds('rm', '../worker', '--yes', ok=False).stderr)
+        self.assertIn('Did you mean: dev-session rm worker?', self.ds('remove', 'worker', ok=False).stderr)
+        self.assertTrue((self.data / 'worker.json').exists())
+
+
 class Listing(Env):
     def test_list_shows_registered_and_unmanaged(self):
         self.ds('one', '--detach')
@@ -787,6 +837,12 @@ class AgentPathAndProjectRoot(MachineHelpers):
         self.assertEqual(self.root(self.rhome), rroot)
         self.assertEqual(self.root(self.home), self.dev)
 
+    def test_rm_on_another_machine(self):
+        self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.ds('etl', '--detach', '--machine', 'local')
+        self.ds('rm', 'etl', '--yes', '--machine', 'box')
+        self.assertEqual(self.sessions(self.rsock), set()); self.assertEqual(self.sessions(), {'etl'})
+        self.assertFalse((self.rhome / '.local/share/dev-session/etl.json').exists())
+
     def test_wt_finds_source_session_on_another_machine(self):
         self.machines(box='user@box')
         self.repo('api', base=self.rhome / 'dev')
@@ -989,6 +1045,13 @@ class PopupKeys(MachineHelpers):
         self.popup('j', 'Type to find'); self.press('-l', 'stop api'); self.press('Enter')
         self.shows('Stop api? [y/N]'); self.press('-l', 'y'); self.press('Enter')
         self.shows('Press Enter to go back'); self.assertEqual(self.sessions(), {'base'})
+
+    def test_rm_in_the_popup(self):
+        self.start('api')
+        self.popup('j', 'Type to find'); self.press('-l', 'rm api'); self.press('Enter')
+        self.shows('Remove api?'); self.press('-l', 'y'); self.press('Enter')
+        self.shows('Press Enter to go back'); self.assertEqual(self.sessions(), {'base'})
+        self.assertFalse((self.data / 'api.json').exists())
 
     def test_new_session_popup_takes_any_name_and_options(self):
         self.repo('api'); self.start('worker')

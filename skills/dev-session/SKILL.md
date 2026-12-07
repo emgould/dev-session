@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -15,6 +15,9 @@ Sessions always run on **this** machine, the one you are running on. Never add `
 
 - **`sessions`:** run `dev-session list` and show the output to the user. It lists every session on every machine. Stop there.
 - **`machine-list` or `machine list`:** run `dev-session machine list` and show the output to the user. Stop there.
+- **`stop NAME` or `rm NAME`:** `stop` closes a session, and its name continues it later. `rm` also forgets it, so its name starts fresh; its folder is kept.
+  1. Run `dev-session list --json` and find NAME. If its `state` is `running` or `waiting`, ask the user to confirm, because whatever runs in it is closed. If NAME is the session you are running in, say that this ends your conversation too. If it isn't running or isn't listed, don't ask.
+  2. Run `dev-session stop NAME --machine local --yes` or `dev-session rm NAME --machine local --yes` and show the user the result. Stop there; don't switch sessions.
 - **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
 - **No arguments:** go to step 2.
 

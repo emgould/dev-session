@@ -19,6 +19,9 @@ LOG = '''#!/usr/bin/env bash
 { printf '%s\\n' "$@"; printf '%s\\n' '--END--'; } >> "$STUB_LOG/$(basename "$0").log"
 '''
 SSH = LOG + r'''
+if [ "$1" = -G ]; then                      # settings only: from the test's file for that host
+  cat "$STUB_LOG/settings-$2" 2>/dev/null || printf 'user me\nhostname %s\nport 22\n' "$2"; exit
+fi
 args=("$@"); i=0; host=""
 while [ $i -lt ${#args[@]} ]; do
   case "${args[$i]}" in
@@ -41,6 +44,12 @@ STUBS = {
     'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
     'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
     'ssh-copy-id': LOG + 'touch "$STUB_LOG/key-copied"\n',
+    # Never the real ones: these would ask this computer's network. Like the real dns-sd, the stub never exits.
+    'tailscale': LOG + 'cat "$STUB_LOG/tailscale.json" 2>/dev/null\n',
+    'dns-sd': LOG + 'echo $$ >> "$STUB_LOG/dns-sd.pids"; [ "$1" = -G ] && f="addr-$3" || f=zone\n'
+              'cat "$STUB_LOG/$f" 2>/dev/null; exec sleep 600\n',
+    'avahi-browse': LOG + 'cat "$STUB_LOG/avahi" 2>/dev/null\n',
+    'scutil': LOG + 'echo this-mac\n',
     'systemctl': LOG,
     'launchctl': LOG,
     'crontab': '#!/usr/bin/env bash\nexit 0\n',
@@ -697,6 +706,149 @@ class MachineHelpers(Env):
 
     def key(self, master, k):
         os.write(master, k.encode())
+
+
+class MachineDiscovery(MachineHelpers):
+    """`machine add` with nothing after it. Everything it can ask is a stub."""
+    def ssh_config(self, text, **settings):
+        (self.home / '.ssh').mkdir(exist_ok=True); (self.home / '.ssh/config').write_text(text)
+        for host, (user, name) in settings.items():
+            (self.logs / ('settings-' + host)).write_text('user %s\nhostname %s\nport 22\n' % (user, name))
+
+    def tailscale(self, *peers, **top):
+        def node(name, os_, online, ip): return dict(DNSName=name + '.example.ts.net.', OS=os_, Online=online, TailscaleIPs=[ip])
+        (self.logs / 'tailscale.json').write_text(json.dumps(dict(dict(
+            BackendState='Running', Self=node('this-one', 'macOS', True, '100.64.0.1'),
+            Peer={str(i): node(*p) for i, p in enumerate(peers)}), **top)))
+
+    def bonjour(self, **hosts):
+        zone, avahi = '', ''
+        for name, (port, ip) in hosts.items():
+            zone += 'My\\032%s._ssh._tcp   SRV     0 0 %d %s.local. ; Replace with unicast FQDN of target host\n' % (name, port, name)
+            avahi += '+;eth0;IPv4;%s;_ssh._tcp;local\n=;eth0;IPv4;%s;_ssh._tcp;local;%s.local;%s;%d;\n' % (name, name, name, ip, port)
+            (self.logs / ('addr-%s.local' % name)).write_text(' 7:35:21.641  Add  40000003  16  %s.local.   %s   4500\n' % (name, ip))
+        (self.logs / 'zone').write_text(zone); (self.logs / 'avahi').write_text(avahi)
+
+    def listing(self):
+        """{host: the lines under it} from the plain output."""
+        out, cur = {}, None
+        for line in self.ds('machine', 'add').stdout.split('\n\nNAME is')[0].splitlines():
+            if line.startswith('  '): out[cur].append(line.strip())
+            else: cur = line; out[cur] = []
+        return out
+
+    def test_lists_all_three_sources_without_connecting(self):
+        self.ssh_config('Host build\n  HostName 192.0.2.10\n', build=('ci', '192.0.2.10'))
+        self.tailscale(('nas', 'linux', True, '100.64.0.2'), ('old', 'linux', False, '100.64.0.3'), ('phone', 'iOS', True, '100.64.0.4'))
+        self.bonjour(mini=(22, '192.0.2.20'), odd=(2222, '192.0.2.21'))
+        found = self.listing()
+        self.assertEqual(set(found), {'build', 'nas.example.ts.net', 'old.example.ts.net', 'mini.local'})
+        self.assertEqual(found['build'], ['found in: SSH config', 'to add it: dev-session machine add NAME build   (logs in as ci)'])
+        self.assertEqual(found['nas.example.ts.net'][1], 'to add it: dev-session machine add NAME USER@nas.example.ts.net')
+        self.assertEqual(found['old.example.ts.net'][1], 'offline')
+        self.assertEqual(found['mini.local'][0], 'found in: local network')
+        self.assertTrue(all(c[0] == '-G' for c in self.log('ssh')))           # read settings, never connected
+        self.assertFalse((self.home / '.config/tmux-session-manager/machines.json').exists())
+
+    def test_ssh_config_patterns_includes_and_code_hosts(self):
+        self.ssh_config('Include extra/*.conf ~/.ssh/more\nInclude config\nHost *\n  User me\nhost=alpha "beta" # note\n'
+                        'Host !no web-* q?\nHost github.com work-git\nHost forge\n',
+                        **{'work-git': ('me', 'ssh.github.com'), 'forge': ('git', 'git.example.com')})
+        (self.home / '.ssh/extra').mkdir(); (self.home / '.ssh/extra/a.conf').write_text('Host gamma\n')
+        (self.home / '.ssh/more').write_text('Host delta alpha\nHost -oProxyCommand=x\n')
+        self.assertEqual(set(self.listing()), {'alpha', 'beta', 'gamma', 'delta'})
+
+    def test_duplicates_this_machine_and_registered_ones(self):
+        self.ssh_config('Host nas\nHost box\nHost box-root\n', box=('me', '192.0.2.30'), **{'box-root': ('root', '192.0.2.30')})
+        node = os.uname().nodename.split('.')[0]
+        self.tailscale(('nas', 'linux', False, '100.64.0.2'), ('mini', 'macOS', False, '100.64.0.5'), (node, 'linux', True, '100.64.0.9'))
+        self.bonjour(nas=(22, '192.0.2.10'), mini=(22, '192.0.2.20'), boxy=(22, '192.0.2.30'), added=(22, '192.0.2.40'), **{'this-one': (22, '192.0.2.50')})
+        self.machines(known='me@192.0.2.40')
+        found = self.listing()
+        self.assertEqual(set(found), {'nas', 'box', 'box-root', 'mini.local', 'added.local'})
+        self.assertEqual(found['nas'][0], 'found in: SSH config, Tailscale, local network')
+        self.assertIn('to add it', found['mini.local'][1])                    # offline on Tailscale, but here
+        self.assertEqual(found['box'][0], 'found in: SSH config, local network')
+        self.assertEqual(found['added.local'][1], 'already added as known')
+
+    def test_hostile_names_are_dropped(self):
+        self.tailscale(BackendState='Running', Peer={
+            'a': dict(DNSName='-oProxyCommand=x', OS='linux', Online=True), 'b': dict(DNSName='a\x1b[31m', OS='linux', Online=True),
+            'c': dict(DNSName='x;reboot', OS='linux', Online=True), 'd': dict(DNSName='fine.example.ts.net.', OS='linux', Online=True)})
+        self.bonjour(**{'-oProxyCommand=y': (22, '192.0.2.1'), 'b\x1b[2J': (22, '192.0.2.2'), '$(id)': (22, '192.0.2.3')})
+        self.assertEqual(set(self.listing()), {'fine.example.ts.net'})
+
+    def test_broken_tools_do_not_hide_the_rest(self):
+        self.ssh_config('Host build\n')
+        for bad in ('not json', '[]', '{"BackendState": "Running", "Peer": [1]}', '{"BackendState": "Stopped"}'):
+            (self.logs / 'tailscale.json').write_text(bad)
+            self.assertEqual(set(self.listing()), {'build'}, bad)
+
+    def test_nothing_found_says_how_to_turn_on_ssh(self):
+        out = self.ds('machine', 'add').stdout
+        for text in ('No machines found', 'Remote Login', 'openssh-server', 'machine add NAME USER@HOST'): self.assertIn(text, out)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'dns-sd is the macOS tool')
+    def test_dns_sd_is_always_ended(self):
+        self.bonjour(mini=(22, '192.0.2.20'))
+        self.assertIn('mini.local', self.listing())
+        for pid in (self.logs / 'dns-sd.pids').read_text().split():
+            with self.assertRaises(ProcessLookupError): os.kill(int(pid), 0)
+
+    def add(self, *steps):
+        """Run it in a terminal. steps: (text to wait for, keys to press)."""
+        _, _, exe = self.install()
+        self.assertTrue(exe.exists())
+        p, master, screen = self.start_tty('machine', 'add')
+        for text, keys in steps:
+            wait_for(lambda text=text: text in screen(), what=repr(text))
+            for k in keys: self.key(master, k)
+        return p, screen
+
+    def registered(self):
+        f = self.home / '.config/tmux-session-manager/machines.json'
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    def test_pick_ssh_config_machine_with_suggestions(self):
+        self.ssh_config('Host build\n', build=('ci', '192.0.2.10'))
+        _p, screen = self.add(('Type an address', [self.ENTER]), ('Username on build [ci]', [self.ENTER]), ('Short name for it [build]', [self.ENTER]))
+        wait_for(lambda: 'Machine build ready' in screen(), timeout=60, what='added')
+        self.assertEqual(self.registered(), {'build': {'host': 'build'}})     # the alias, so its settings apply
+        self.assertIn('Remote Login', screen())
+        self.assertTrue((self.rhome / '.local/bin/dev-session').exists())
+
+    def test_pick_network_machine_with_own_answers(self):
+        self.tailscale(('gone', 'linux', False, '100.64.0.3'), ('nas', 'linux', True, '100.64.0.2'))   # the offline one is skipped
+        _p, screen = self.add(('Type an address', [self.ENTER]), ('Username on nas.example.ts.net', ['-x\r']), ('Not a username', ['root\r']),
+                              ('Short name for it [nas]', ['all\r']), ('all is taken', ['store\r']))
+        wait_for(lambda: 'Machine store ready' in screen(), timeout=60, what='added')
+        self.assertEqual(self.registered(), {'store': {'host': 'root@nas.example.ts.net'}})
+
+    def test_type_an_address(self):
+        _p, screen = self.add(('Type an address', [self.ENTER]), ('Address:', ['-oProxyCommand=x\r']), ('Type a name or address, such as', ['me@192.0.2.9\r']),
+                              ('Username on 192.0.2.9 [me]', [self.ENTER]), ('Short name for it [machine]', [self.ENTER]))
+        wait_for(lambda: 'Machine machine ready' in screen(), timeout=60, what='added')
+        self.assertEqual(self.registered(), {'machine': {'host': 'me@192.0.2.9'}})
+
+    def test_cancel_adds_nothing(self):
+        self.ssh_config('Host build\n')
+        for steps in ([('Type an address', [self.ESC])], [('Type an address', [self.ENTER]), ('Username on build', ['\x04'])]):
+            p, master, screen = self.start_tty('machine', 'add')
+            for text, keys in steps:
+                wait_for(lambda text=text, screen=screen: text in screen(), what=repr(text))
+                for k in keys: self.key(master, k)
+            self.assertNotEqual(p.wait(timeout=10), 0); wait_for(lambda screen=screen: 'Cancelled' in screen(), what='message')
+        self.assertEqual(self.registered(), {})
+
+    def test_long_list_scrolls_to_the_end(self):
+        self.ssh_config(''.join('Host h%02d\n' % i for i in range(60)))
+        _p, master, screen = self.start_tty('machine', 'add')
+        wait_for(lambda: 'h00' in screen(), what='list')
+        self.assertNotIn('h59', screen())
+        for _ in range(60): self.key(master, self.DOWN)
+        wait_for(lambda: '> Type an address' in screen() and 'openssh-server' in screen(), what='end of the list')
+        self.key(master, self.UP); self.key(master, self.ENTER)
+        wait_for(lambda: 'Username on h59' in screen(), what='last machine')
 
 
 class MachinePicker(MachineHelpers):

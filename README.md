@@ -145,23 +145,31 @@ If a session is open in several terminals, it is sized for the largest, so openi
 **Ctrl+B `n`** takes a name for a new session, with the same options if you want them.
 
 **Cmd+B on a Mac:** terminals don't pass the Command key to tmux, but some can send Ctrl+B when you press Cmd+B:
-- **iTerm2:** Settings → Keys → Key Bindings → **+**, press Cmd+B, choose *Send Hex Code*, enter `0x02`.
+- **iTerm2:** add a key; see [iTerm2 setup](#iterm2-setup).
 - **Ghostty:** add `keybind = cmd+b=text:\x02` to its config.
 - **Apple Terminal** can't do this; use Ctrl+B.
 
 Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
 
+### iTerm2 setup
+
+Three optional keys for iTerm2 on a Mac. Add them on the Mac you type on; they then work in sessions on every machine.
+
+For each one, open iTerm2 → Settings → Keys → Key Bindings, click **+**, press the key, and choose the action and value:
+
+| Key | Action | Value | What it does |
+| --- | --- | --- | --- |
+| Cmd+B | *Send Hex Code* | `0x02` | Same as Ctrl+B |
+| Shift+Enter | *Send Hex Code* | `0x0a` | New line in Claude Code |
+| Cmd+Shift+V | *Run Coprocess* | `~/.local/bin/dev-session paste` | [Paste images and files](#paste-images-and-files-iterm2-on-a-mac) |
+
+**Shift+Enter:** without this key, tmux passes Shift+Enter on as plain Enter, so Claude Code sends your message instead of starting a new line. Ctrl+J starts a new line without any setup. At a shell prompt, Shift+Enter still acts like Enter.
+
 ### Paste images and files (iTerm2 on a Mac)
 
 Cmd+V pastes only text, and an agent on another machine can't see your Mac's clipboard. One iTerm2 key fixes both: it copies what is on the clipboard to the machine your session runs on (Mac or Linux) and types its path there.
 
-Set it up once: iTerm2 → Settings → Keys → Key Bindings → **+**, press the key you want (e.g. Cmd+Shift+V), choose *Run Coprocess*, and enter:
-
-```
-~/.local/bin/dev-session paste
-```
-
-Then copy an image (Cmd+Ctrl+Shift+4 copies a screenshot), or files or folders in Finder (Cmd+C), press the key in a session, and write your question after the path.
+Add the Cmd+Shift+V key from [iTerm2 setup](#iterm2-setup) (any other free key works too). Then copy an image (Cmd+Ctrl+Shift+4 copies a screenshot), or files or folders in Finder (Cmd+C), press the key in a session, and write your question after the path.
 
 - **Where files go:** `~/.cache/dev-session/pasted` on the session's machine, readable only by that account. Copies older than 7 days are removed the next time you paste there. In a session on this Mac, files aren't copied: you get their own paths.
 - **Limits:** 200 MB at a time, and nothing is typed unless everything arrived. Links inside folders stay links.

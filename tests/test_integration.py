@@ -566,6 +566,74 @@ class UsageErrors(Env):
         self.assertIn('Did you mean: dev-session asked', ds('askd', ok=False).stderr)
         self.assertFalse((self.dev / 'askd').exists())
 
+    def slash(self, name, *args, tab=None, ok=True):
+        """/ds typed in the session tab, or outside tmux."""
+        env = self.env
+        if tab:
+            sock, pane = self.tmux('display-message', '-p', '-t', tab + ':', '#{socket_path},#{pid},0 #{pane_id}').stdout.split()
+            env = dict(env, TMUX=sock, TMUX_PANE=pane)
+        return self.ds(name, *args, '--inherit', 'claude', '--machine', 'local', '--detach', env=env, ok=ok)
+
+    def test_slash_command_starts_beside_a_session_in_a_subfolder(self):
+        self.ds('web', '--folder', 'shop/web', '--detach')
+        self.slash('cart', tab='web')
+        self.assertEqual(self.record('cart')['cwd'], str(self.dev / 'shop/cart'))
+        self.assertEqual(self.record('cart')['agent'], 'claude')
+        self.assertTrue((self.dev / 'shop/cart').is_dir())
+        self.assertFalse((self.dev / 'cart').exists())
+        self.slash('shell', '--terminal', tab='cart')                # from the new one, with another program
+        self.assertEqual((self.record('shell')['cwd'], self.record('shell')['agent']), (str(self.dev / 'shop/shell'), 'shell'))
+        self.assertIn('Did you mean: dev-session cart', self.slash('crt', tab='web', ok=False).stderr)
+        self.assertFalse((self.dev / 'shop/crt').exists())           # a typo makes no folder
+
+    def test_slash_command_beside_a_session_inside_a_repository(self):
+        repo = self.repo('shop')
+        self.ds('web', '--folder', 'shop/web', '--detach')
+        self.slash('cart', tab='web')
+        self.assertEqual(self.record('cart')['cwd'], str(repo / 'cart'))
+        self.slash('fix', '--wt', tab='web')                         # --wt is still the whole project
+        self.assertEqual(self.record('fix')['cwd'], str(self.dev / 'shop-wt-fix'))
+
+    def test_slash_command_otherwise_uses_the_project_folder(self):
+        outside = self.tmp / 'outside'
+        for name, folder, new in (('top', 'top', 'apple'), ('other', 'shop/web', 'birch'),
+                                  ('out', str(outside / 'out'), 'cedar'), ('dots', '../outside/dots', 'fig')):
+            self.ds(name, '--folder', folder, '--detach')
+            self.slash(new, tab=name)
+            self.assertEqual(self.record(new)['cwd'], str(self.dev / new))
+        self.tmux('new-session', '-d', '-s', 'plain', '-c', str(self.dev / 'shop/web'))   # not a dev-session
+        self.slash('unlisted', tab='plain')
+        self.assertEqual(self.record('unlisted')['cwd'], str(self.dev / 'unlisted'))
+        self.slash('no-tmux')
+        self.assertEqual(self.record('no-tmux')['cwd'], str(self.dev / 'no-tmux'))
+
+    def test_slash_command_does_not_start_beside_a_worktree(self):
+        tree = self.repo('shop') / '.trees/fix'
+        self.sh('git', 'worktree', 'add', '-q', '-b', 'fix', str(tree), cwd=self.dev / 'shop')
+        self.ds('fix', '--folder', 'shop/.trees/fix', '--detach')
+        self.slash('cart', tab='fix')
+        self.assertEqual(self.record('cart')['cwd'], str(self.dev / 'cart'))
+        self.ds('web', '--folder', 'shop/.trees/fix/web', '--detach')   # a subfolder inside one is fine
+        self.slash('till', tab='web')
+        self.assertEqual(self.record('till')['cwd'], str(tree / 'till'))
+
+    def test_slash_command_subfolder_rule_leaves_the_rest_alone(self):
+        self.ds('web', '--folder', 'shop/web', '--detach')
+        self.slash('asked', '--folder', 'other', tab='web')
+        self.assertEqual(self.record('asked')['cwd'], str(self.dev / 'other'))
+        self.ds('old', '--detach'); self.ds('stop', 'old', '--yes')
+        self.slash('old', tab='web')                                 # continues where it was
+        self.assertEqual(self.record('old')['cwd'], str(self.dev / 'old'))
+        sock, pane = self.tmux('display-message', '-p', '-t', 'web:', '#{socket_path},#{pid},0 #{pane_id}').stdout.split()
+        self.ds('typed', '--claude', '--detach', env=dict(self.env, TMUX=sock, TMUX_PANE=pane))   # not /ds
+        self.assertEqual(self.record('typed')['cwd'], str(self.dev / 'typed'))
+
+    def test_slash_command_subfolder_through_a_link(self):
+        link = self.tmp / 'link'; link.symlink_to(self.dev)           # another path to the project folder
+        self.ds('web', '--folder', str(link / 'shop/web'), '--detach')
+        self.slash('cart', tab='web')
+        self.assertTrue(os.path.samefile(self.record('cart')['cwd'], self.dev / 'shop/cart'))
+
     def test_terminal_option(self):
         self.ds('t', '--terminal', '--detach'); self.assertEqual(self.record('t')['agent'], 'shell')
         self.ds('c', '--claude', '--detach')

@@ -178,7 +178,7 @@ Ctrl+B `j` is the quickest way to switch, and works from any session. You can al
 In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 
 - **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db` or `db --terminal`.
-- **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in.
+- **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in. From a session in a subfolder with its own name, such as `web` in `~/dev/shop/web`, the new one goes beside it: `~/dev/shop/api`. From a session in a Git worktree's own folder, it still goes in `~/dev/api`.
 - **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.

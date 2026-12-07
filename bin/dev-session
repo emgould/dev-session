@@ -250,6 +250,24 @@ def current_project():
     if common and os.path.basename(common) == '.git': return os.path.dirname(common)
     return git('rev-parse', '--show-toplevel', cwd=cwd)
 
+def sibling_folder(n):
+    """The folder n beside the current session's, if that one is named after its session and is in a
+    folder below the project folder: in ROOT/shop/api, session api, it is ROOT/shop/n. Otherwise None."""
+    pane = os.getenv('TMUX_PANE')
+    name = pane and tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip()
+    v = load(name) if name else None
+    if not v: return None
+    cwd, root = pathlib.Path(v['cwd']), root_folder()
+    if '..' in cwd.parts: cwd = cwd.resolve()
+    if cwd.name != name or not cwd.is_dir() or not root.is_dir(): return None
+    # samefile: the same folder can have two paths (a link or a bind mount).
+    if not any(p.samefile(root) for p in cwd.parents) or cwd.parent.samefile(root): return None
+    # Not beside a worktree: its neighbours are other worktrees, not projects.
+    top, own, common = (git('rev-parse', '--path-format=absolute', o, cwd=cwd)
+                        for o in ('--show-toplevel', '--git-dir', '--git-common-dir'))
+    if top and own != common and cwd.samefile(top): return None
+    return cwd.parent / n
+
 def wanted_agent(a):
     return 'claude' if a.claude else 'grok' if a.grok else 'shell' if a.terminal else None
 
@@ -1331,7 +1349,7 @@ def main():
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
-    p.add_argument('--inherit', choices=['claude', 'grok'], help=argparse.SUPPRESS)   # /ds: the agent it was typed in
+    p.add_argument('--inherit', choices=['claude', 'grok'], help=argparse.SUPPRESS)   # /ds: the agent it was typed in; also the parent folder
     p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
     p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
@@ -1424,9 +1442,12 @@ def main():
                 'For a worktree of a folder, name the session once: dev-session %s --wt --folder %s'
                 % (a.wt, n, a.wt, a.folder))
     new = not (load(n) or exists(n))
-    if a.inherit and new and a.wt in (None, '', n) and not wanted_agent(a):
-        check_new_name(n, a, [(k, None) for k in local_names()])
-        setattr(a, a.inherit, True)
+    if a.inherit and new and a.wt in (None, '', n):
+        if not wanted_agent(a):
+            check_new_name(n, a, [(k, None) for k in local_names()])
+            setattr(a, a.inherit, True)
+        if a.wt is None and not (a.folder or a.cwd):
+            a.folder = sibling_folder(n)
     if a.wt in ('', n):
         if new and not (a.folder or a.cwd):
             a.cwd = current_project()

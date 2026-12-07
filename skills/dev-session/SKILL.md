@@ -42,7 +42,7 @@ Run the command on this machine, detached:
 dev-session <command> --inherit <agent> --machine local --detach
 ```
 
-`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok. If you are neither, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it, and `--wt` uses the project of the tab you are in.
+`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok. If you are neither, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it (in the project folder, or beside the current session's folder when that is a subfolder named after its session), and `--wt` uses the project of the tab you are in.
 
 Do not add `--detach` or `--machine local` if the command already has them. If the command has `--machine` with another machine's name, don't run it: tell the user that `/dev-session` only works on this machine and that they can run the command in a terminal instead.
 

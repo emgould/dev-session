@@ -906,7 +906,9 @@ class PopupKeys(MachineHelpers):
         return self.tmux('list-clients', '-F', '#{client_session}', sock=sock).stdout.split()
 
     def shows(self, text): wait_for(lambda: text in self.screen(), what=repr(text))
-    def lands_in(self, name, sock=None): wait_for(lambda: self.current(sock) == [name], what='client in ' + name)
+    def lands_in(self, name, sock=None):
+        wait_for(lambda: self.current(sock) == [name], what='client in ' + name)
+        wait_for(lambda: 'Esc: close' not in self.screen(), what='popup closed')   # until then it takes the keys
 
     def test_filter_and_open(self):
         self.start('api', 'docs')

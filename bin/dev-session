@@ -2,11 +2,12 @@
 """dev-session: persistent tmux sessions for shells and coding agents.
 
   dev-session                      pick a session and attach
-  dev-session NAME [--claude|--grok] [--folder DIR] [--machine M]
+  dev-session NAME [--claude|--grok|--terminal] [--folder DIR] [--machine M]
                                    start, attach to, or bring back a session
   dev-session NAME --wt WT         new session WT in a git worktree beside NAME's folder
-  dev-session NAME --wt --folder DIR
-                                   new session NAME in a git worktree of DIR (branch NAME)
+  dev-session NAME --wt [--folder DIR]
+                                   new session NAME in a git worktree (branch NAME) of the
+                                   project you are in, or of DIR
   dev-session list                 every session on every machine
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X)
   dev-session machine add NAME HOST [--run-as USER]
@@ -110,7 +111,7 @@ def variant(n, existing):
 def check_new_name(n, a, where):
     """A plain `dev-session NAME` for a session that doesn't exist yet: refuse it
     if NAME looks like a mistyped command or session, rather than start a new session."""
-    if a.new or a.claude or a.grok or a.folder or a.cwd or a.wt is not None or a.id: return
+    if a.new or wanted_agent(a) or a.folder or a.cwd or a.wt is not None or a.id: return
     # Stricter than the hints on failed commands: this blocks a name the user may really want.
     cmds = similar(n, COMMANDS, 0.75)
     hits = [] if any(variant(n, k) for k, _ in where) else similar(n, [k for k, _ in where], 0.75)
@@ -120,7 +121,7 @@ def check_new_name(n, a, where):
              else 'There is no session named %s.' % n]
     lines += ['Did you mean: dev-session %s' % c for c in cmds]
     lines += ['Did you mean: dev-session %s%s' % (h, '   (on %s)' % at[h] if at[h] else '') for h in hits]
-    lines.append('To start a new session named %s anyway, add --claude, --grok or --folder DIR.' % n)
+    lines.append('To start a new session named %s anyway, add --claude, --grok, --terminal or --folder DIR.' % n)
     raise SystemExit('\n'.join(lines))
 
 def machine_named(name, ms):
@@ -224,22 +225,32 @@ def fresh_record(agent, cwd):
     return dict(agent=agent, cwd=str(cwd), conversation_id=str(uuid.uuid4()) if agent != 'shell' else None,
                 started_at=time.time(), enabled=True)
 
-def requested_folder(a):
-    if a.cwd:
-        cwd = pathlib.Path(a.cwd).expanduser()
-    elif folder_needs_root(a):
-        cwd = root_folder() / (a.folder or '')
-    else:
-        cwd = pathlib.Path(a.folder).expanduser()
-    if a.folder and not cwd.is_dir():
-        raise SystemExit('Folder not found: %s.%s' % (cwd, folder_hint(cwd)))
+def requested_folder(a, n=None):
+    """The --folder for a new session, or the folder named after it, made if needed.
+    Without n the folder has to exist (a worktree needs a project)."""
+    if a.cwd: return pathlib.Path(a.cwd).expanduser()
+    cwd = root_folder() / (a.folder or n) if folder_needs_root(a) else pathlib.Path(a.folder).expanduser()
+    if not cwd.is_dir():
+        if not n: raise SystemExit('Folder not found: %s.%s' % (cwd, folder_hint(cwd)))
+        try: cwd.mkdir(parents=True)
+        except OSError as e: raise SystemExit('Could not make the folder %s: %s' % (cwd, e.strerror)) from None
+        print('Made the folder %s' % cwd, file=sys.stderr)
     return cwd
 
-def wanted_agent(a):
-    return 'claude' if a.claude else 'grok' if a.grok else None
+def current_project():
+    """The Git project of the tab (or folder) this was typed in. In a worktree: the project it was made from."""
+    # An agent's commands can be in another folder than the agent, so ask tmux where its pane is.
+    pane = os.getenv('TMUX_PANE')
+    cwd = (pane and tmux_out('display-message', '-p', '-t', pane, '#{pane_current_path}').strip()) or os.getcwd()
+    common = git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=cwd)
+    if common and os.path.basename(common) == '.git': return os.path.dirname(common)
+    return git('rev-parse', '--show-toplevel', cwd=cwd)
 
-def new_record(a):
-    return fresh_record(wanted_agent(a) or 'shell', requested_folder(a))
+def wanted_agent(a):
+    return 'claude' if a.claude else 'grok' if a.grok else 'shell' if a.terminal else None
+
+def new_record(n, a):
+    return fresh_record(wanted_agent(a) or 'shell', requested_folder(a, n))
 
 def git(*args, cwd):
     r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
@@ -297,7 +308,7 @@ def open_session(n, a, fresh=None):
             v['enabled'] = True; save(n, v)
         return
     if v is None:
-        v = fresh or new_record(a)
+        v = fresh or new_record(n, a)
     argv = agent_argv(n, v); check_executable(argv)
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
     run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))
@@ -640,7 +651,7 @@ class Parser(argparse.ArgumentParser):
                     out.append('Did you mean %s instead of %s?' % (guess, word))
                     named.append(guess)
         if 'not allowed with argument' in message:
-            out.append('Choose one agent: --claude or --grok.')
+            out.append('Choose one: --claude, --grok or --terminal.')
         examples = [e for o in dict.fromkeys(named) for e in EXAMPLES.get(o, [])]
         if examples:
             width = max(len(c) for c, _ in examples) + 3
@@ -668,6 +679,7 @@ class Popup:
     command. new=True (Ctrl+B n): only the typing line, for a new session."""
     def __init__(self, client, new):
         self.client, self.new = client, new
+        os.environ.pop('TMUX_PANE', None)                      # not the tab's pane; the popup starts in the tab's folder
         self.text, self.message, self.key = '', '', None       # key: the highlighted row, None for the first
         self.ms = {} if new else machines()
         self.found, self.threads = {}, []
@@ -755,7 +767,7 @@ class Popup:
             if len(where) > 1: self.message = '%s runs on %s; add --machine' % (n, ', '.join(where)); return False
             if where: machine = where[0]; argv += ['--machine', machine]
             elif len(argv) == 1:
-                try: check_new_name(n, argparse.Namespace(new=False, claude=False, grok=False, folder=None, cwd=None, wt=None, id=None),
+                try: check_new_name(n, argparse.Namespace(new=False, claude=False, grok=False, terminal=False, folder=None, cwd=None, wt=None, id=None),
                                     [(k, m) for k, m, _ in self.sessions()])
                 except SystemExit as e: self.message = str(e); return False
         return self.start(argv, None if machine == 'local' else machine)
@@ -845,11 +857,12 @@ def main():
     agent = p.add_mutually_exclusive_group()
     agent.add_argument('--claude', action='store_true', help='run Claude Code')
     agent.add_argument('--grok', action='store_true', help='run Grok')
-    p.add_argument('--folder', metavar='DIR', help="start a new session in DIR: relative to the machine's project "
-                   'folder, or a full path')
+    agent.add_argument('--terminal', action='store_true', help='run a plain terminal (the default, except for /ds in an agent)')
+    p.add_argument('--folder', metavar='DIR', help="start a new session in DIR, made if needed: relative to the machine's "
+                   'project folder, or a full path (default: NAME)')
     p.add_argument('--wt', metavar='WT', nargs='?', const='',
                    help="new session WT in a git worktree (branch WT) beside NAME's folder; without WT, "
-                   'new session NAME in a git worktree (branch NAME) of --folder')
+                   'new session NAME in a git worktree (branch NAME) of --folder, or of the project you are in')
     p.add_argument('--machine', metavar='M', help='run on a registered machine (default: where NAME already '
                    'runs; a new session asks)')
     p.add_argument('--yes', action='store_true', help='do not ask for confirmation')
@@ -860,6 +873,7 @@ def main():
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
+    p.add_argument('--inherit', choices=['claude', 'grok'], help=argparse.SUPPRESS)   # /ds: the agent it was typed in
     p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
     p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
@@ -942,10 +956,17 @@ def main():
         p.error("--wt %s makes a worktree of session %s's project, so --folder can't be used with it. "
                 'For a worktree of a folder, name the session once: dev-session %s --wt --folder %s'
                 % (a.wt, n, a.wt, a.folder))
+    new = not (load(n) or exists(n))
+    if a.inherit and new and a.wt in (None, '', n) and not wanted_agent(a):
+        check_new_name(n, a, [(k, None) for k in local_names()])
+        setattr(a, a.inherit, True)
     if a.wt in ('', n):
-        if not a.folder and not (load(n) or exists(n)):
-            p.error('--wt without a name needs --folder (the project to make a worktree of)')
-        if a.machine is None and not a.detach and interactive():
+        if new and not (a.folder or a.cwd):
+            a.cwd = current_project()
+            if not a.cwd:
+                p.error('--wt without a name needs --folder (the project to make a worktree of), '
+                        'or a tab or folder that is in a Git project')
+        elif a.machine is None and not a.detach and interactive():
             choose_machine(n, a)
         if folder_needs_root(a) and not load(n) and not exists(n):
             root_folder(ask=interactive())        # ask before taking the lock

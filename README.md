@@ -12,7 +12,7 @@
 `dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
 
 ```bash
-dev-session api --claude --folder api        # Claude working in ~/dev/api
+dev-session api --claude                      # Claude working in ~/dev/api
 dev-session api --wt web-test                 # a second Claude in a git worktree of it
 dev-session list                              # everything, on every machine
 ```
@@ -92,9 +92,9 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session` | Pick a session and attach |
 | `dev-session NAME` | Start a shell session, attach to it, or bring it back |
 | `dev-session NAME --claude` / `--grok` | The same, running Claude Code or Grok |
-| `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path |
+| `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path. Without it, DIR is NAME. The folder is made if it doesn't exist |
 | `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
-| `dev-session NAME --wt --folder DIR` | New session NAME in a Git worktree (branch NAME) of the project in DIR |
+| `dev-session NAME --wt` | New session NAME in a Git worktree (branch NAME) of the project you are in. Add `--folder DIR` for another project |
 | `dev-session --set-root DIR` | Change the machine's project folder |
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session for good |
@@ -136,7 +136,7 @@ If a session is open in several terminals, it is sized for the largest, so openi
 
 **Ctrl+B `j`** opens a popup with your sessions on every machine:
 - Type to filter the list, choose with the arrow keys, and press Enter to open the session.
-- Or type any command without `dev-session` in front, such as `api --claude --folder api` or `web-test --claude --wt --folder api`. A mistake stays in the popup so you can correct it. A new session starts on this machine unless you add `--machine M`.
+- Or type any command without `dev-session` in front, such as `api --claude`, or `web-test --claude --wt` for a worktree of the project in this tab. A mistake stays in the popup so you can correct it. A new session starts on this machine unless you add `--machine M`.
 - A session on another machine takes over the terminal instead of opening inside this tmux. Detach from it (Ctrl+B `d`) to come back to the session you left.
 
 **Ctrl+B `n`** takes a name for a new session, with the same options if you want them.
@@ -154,8 +154,10 @@ Ctrl+B `j` is the quickest way to switch, and works from any session. You can al
 
 In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 
-- **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db --claude --folder db`.
-- **`/ds api --claude --folder api`** or **`/ds api --wt web-test`** starts that session.
+- **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db` or `db --terminal`.
+- **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in.
+- **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
+- **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 
@@ -204,11 +206,11 @@ SSH works over Tailscale as usual: key login set up by `machine add` (on a Mac, 
 
 Each machine has a project folder, the folder that holds your projects (for example `~/dev`). The first time you start a session on a machine, `dev-session` asks for it (a full path to an existing folder) and remembers it. Change it any time with `dev-session --set-root DIR [--machine NAME]`. For another machine, give a full path or quote `~`, so it means the home folder there. Without a terminal to ask in (scripts, agents), starting a session before it is set stops with an error that says how to set it.
 
-A new session starts in the project folder. `--folder api` starts it in `~/dev/api` instead (nested paths like `clients/acme` work too), and a full path like `--folder /srv/app` is used as it is. Existing sessions keep their folders.
+A new session starts in the folder with its name: `dev-session api` starts in `~/dev/api`. `--folder web` starts it in `~/dev/web` instead (nested paths like `clients/acme` work too), and a full path like `--folder /srv/app` is used as it is. A folder that doesn't exist is made, except with `--wt`, which needs a Git project. Existing sessions keep their folders.
 
 `dev-session api --wt web-test` finds session `api` on whichever machine runs it and, on that machine, creates a Git worktree of `api`'s repository beside it (`~/dev/api-wt-web-test`) on branch `web-test`, from `api`'s current commit, or checks the branch out if it already exists. It then opens a new session `web-test` there, running the same agent; `api` is left as it is. Running it again just opens `web-test`. Nothing is ever pulled, merged or deleted for you.
 
-To start from a folder instead of a session, leave out the worktree name: `dev-session web-test --claude --wt --folder api` creates the same worktree `~/dev/api-wt-web-test` on branch `web-test` and opens Claude there as session `web-test`. Add `--machine M` to do it on another machine.
+To start from the project you are in, leave out the worktree name: `dev-session web-test --claude --wt`, typed in a tab or folder of the project. In a worktree, that means the project it was made from. To start from another folder, add it: `dev-session web-test --claude --wt --folder api` creates the same worktree `~/dev/api-wt-web-test` on branch `web-test` and opens Claude there as session `web-test`. Add `--machine M` to do it on another machine.
 
 ## Files
 

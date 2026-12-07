@@ -92,9 +92,9 @@ class Env(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # helpers
-    def ds(self, *args, ok=True, exe=None, env=None):
+    def ds(self, *args, ok=True, exe=None, env=None, cwd=None):
         r = subprocess.run([sys.executable, str(exe or BIN), *args], env=env or self.env,
-                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=cwd or self.home)
         if ok and r.returncode:
             self.fail('dev-session %s failed (%d):\n%s%s' % (' '.join(args), r.returncode, r.stdout, r.stderr))
         return r
@@ -104,7 +104,7 @@ class Env(unittest.TestCase):
 
     def tmux(self, *args, sock=None):
         return subprocess.run(['tmux', *args], env=dict(self.env, TMUX_TMPDIR=str(sock or self.sock)),
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, cwd=self.home)
 
     def sessions(self, sock=None):
         r = self.tmux('list-sessions', '-F', '#{session_name}', sock=sock)
@@ -299,9 +299,13 @@ class Listing(Env):
 
 
 class Folders(Env):
-    def test_new_session_starts_in_project_folder(self):
-        self.ds('s', '--detach')
-        self.assertEqual(self.record('s')['cwd'], str(self.dev))
+    def test_folder_defaults_to_the_name_and_is_made(self):
+        r = self.ds('s', '--detach')
+        self.assertEqual(self.record('s')['cwd'], str(self.dev / 's')); self.assertTrue((self.dev / 's').is_dir())
+        self.assertIn('Made the folder', r.stderr)
+        (self.dev / 'old').mkdir(); (self.dev / 'old/file').touch()
+        self.assertNotIn('Made', self.ds('old', '--claude', '--detach').stderr)       # an existing one is used as it is
+        self.assertEqual(self.record('old')['cwd'], str(self.dev / 'old')); self.assertTrue((self.dev / 'old/file').exists())
 
     def test_folder_relative_nested_and_absolute(self):
         (self.dev / 'clients/acme').mkdir(parents=True)
@@ -311,9 +315,14 @@ class Folders(Env):
         self.assertEqual(self.record('a')['cwd'], str(self.dev / 'clients/acme'))
         self.assertEqual(self.record('b')['cwd'], str(elsewhere))
 
-    def test_missing_folder_refused(self):
-        r = self.ds('c', '--folder', 'nope', '--detach', ok=False)
-        self.assertIn('Folder not found', r.stderr)
+    def test_missing_folder_is_made(self):
+        for name, folder, path in (('c', 'new/nested', self.dev / 'new/nested'), ('d', str(self.tmp / 'full'), self.tmp / 'full')):
+            self.ds(name, '--folder', folder, '--detach')
+            self.assertEqual(self.record(name)['cwd'], str(path)); self.assertTrue(path.is_dir())
+
+    def test_folder_that_cannot_be_made(self):
+        (self.dev / 'file').touch()
+        self.assertIn('Could not make the folder', self.ds('file', '--detach', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
 
     def test_no_project_folder_without_terminal_is_an_error(self):
@@ -327,7 +336,7 @@ class Folders(Env):
         code = self.tmp / 'code'; code.mkdir()
         self.assertIn(str(code), self.ds('--set-root', str(code)).stdout)
         self.ds('e', '--detach')
-        self.assertEqual(self.record('e')['cwd'], str(code))
+        self.assertEqual(self.record('e')['cwd'], str(code / 'e'))
 
     def test_set_root_rejects_missing_folder(self):
         r = self.ds('--set-root', str(self.tmp / 'nope'), ok=False)
@@ -388,6 +397,22 @@ class Worktrees(Env):
         self.assertIn('dev-session other --wt --folder api', r.stderr)
         self.assertEqual(self.sessions(), set())
 
+    def test_wt_without_folder_uses_the_project_you_are_in(self):
+        api = self.repo('api'); (api / 'src').mkdir(); other = self.repo('other')
+        def made(name): return self.record(name)['cwd']
+        self.ds('one', '--wt', '--claude', '--detach', cwd=api / 'src')
+        self.assertEqual(made('one'), str(self.dev / 'api-wt-one'))
+        # From a worktree: of the project it belongs to, at that project's commit.
+        self.sh('git', 'commit', '-qm', 'only in one', '--allow-empty', cwd=made('one'))
+        self.ds('two', '--wt', '--detach', cwd=made('one'))
+        self.assertEqual(made('two'), str(self.dev / 'api-wt-two'))
+        self.assertEqual(self.sh('git', 'rev-parse', 'HEAD', cwd=made('two')), self.sh('git', 'rev-parse', 'HEAD', cwd=api))
+        # In an agent's tab: the tab's project, even if the agent's command runs in another folder.
+        self.wait_log('claude', 1)
+        sock, pane = self.tmux('display-message', '-p', '-t', 'one:', '#{socket_path},#{pid},0 #{pane_id}').stdout.split()
+        self.ds('three', '--wt', '--detach', cwd=other, env=dict(self.env, TMUX=sock, TMUX_PANE=pane))
+        self.assertEqual(made('three'), str(self.dev / 'api-wt-three'))
+
     def test_wt_without_name_needs_folder_and_git(self):
         r = self.ds('codex', '--wt', '--detach', ok=False)
         self.assertIn('--wt without a name needs --folder', r.stderr)
@@ -413,7 +438,7 @@ class UsageErrors(Env):
         r = self.ds('api', 'extra', ok=False)                  # nothing specific to show: the commands
         self.assertIn('Usage:', r.stderr)
         self.assertIn('  dev-session machine list', r.stderr)
-        self.assertIn('Choose one agent', self.ds('api', '--claude', '--grok', ok=False).stderr)
+        self.assertIn('Choose one: --claude, --grok or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
 
     def test_errors_with_examples_skip_the_command_list(self):
@@ -424,7 +449,7 @@ class UsageErrors(Env):
     def test_mistyped_command_does_not_start_a_session(self):
         r = self.ds('lst', '--detach', ok=False)
         self.assertIn('Did you mean: dev-session list', r.stderr)
-        self.assertIn('add --claude, --grok or --folder', r.stderr)
+        self.assertIn('add --claude, --grok, --terminal or --folder', r.stderr)
         self.assertIn('Did you mean: dev-session stop api?', self.ds('stpo', 'api', ok=False).stderr)
         self.assertIn('options start with --', self.ds('api', 'extra', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
@@ -446,7 +471,7 @@ class UsageErrors(Env):
     def test_runtime_errors_suggest_what_exists(self):
         self.repo('api')
         self.ds('api', '--folder', 'api', '--detach')
-        r = self.ds('web', '--folder', 'apy', '--detach', ok=False)
+        r = self.ds('web', '--wt', '--folder', 'apy', '--detach', ok=False)
         self.assertIn('Folder not found', r.stderr)
         self.assertIn('Did you mean %s?' % (self.dev / 'api'), r.stderr)
         r = self.ds('apj', '--wt', 'web', '--detach', ok=False)
@@ -469,6 +494,24 @@ class UsageErrors(Env):
         rows = json.loads(self.ds('list', '--json').stdout)
         self.assertEqual(sorted(r['name'] for r in rows), ['api', 'web-test'])
         self.assertTrue(all({'name', 'agent', 'state', 'cwd'} <= set(r) for r in rows))
+
+    def test_slash_command_inherits_the_agent(self):
+        def ds(name, *args, agent='claude', ok=True):
+            return self.ds(name, *args, '--inherit', agent, '--machine', 'local', '--detach', ok=ok)
+        def made(name): v = self.record(name); return v['agent'], v['cwd']
+        ds('one'); self.assertEqual(made('one'), ('claude', str(self.dev / 'one')))
+        ds('two', agent='grok'); self.assertEqual(made('two'), ('grok', str(self.dev / 'two')))
+        ds('plain', '--terminal'); self.assertEqual(made('plain'), ('shell', str(self.dev / 'plain')))
+        ds('asked', '--grok', '--folder', 'other'); self.assertEqual(made('asked'), ('grok', str(self.dev / 'other')))
+        ds('two'); ds('plain'); self.assertEqual((made('two')[0], made('plain')[0]), ('grok', 'shell'))   # existing: just opened
+        self.assertIn('Did you mean: dev-session asked', ds('askd', ok=False).stderr)
+        self.assertFalse((self.dev / 'askd').exists())
+
+    def test_terminal_option(self):
+        self.ds('t', '--terminal', '--detach'); self.assertEqual(self.record('t')['agent'], 'shell')
+        self.ds('c', '--claude', '--detach')
+        self.assertIn('c is a claude session', self.ds('c', '--terminal', '--detach', ok=False).stderr)
+        self.assertIn('Choose one', self.ds('x', '--terminal', '--claude', '--detach', ok=False).stderr)
 
 
 class Restore(Env):
@@ -724,7 +767,7 @@ class AgentPathAndProjectRoot(MachineHelpers):
         wait_for(lambda: 'Not an existing folder' in screen(), what='retry message')
         self.key(master, str(code) + '\r')
         wait_for(lambda: 'first' in self.sessions(), what='session')
-        self.assertEqual(self.record('first')['cwd'], str(code))
+        self.assertEqual(self.record('first')['cwd'], str(code / 'first'))
         self.assertEqual(self.root(self.home), code)
 
     def test_end_of_input_at_prompt_cancels(self):
@@ -928,12 +971,18 @@ class PopupKeys(MachineHelpers):
         self.lands_in('codex')
         v = self.record('codex'); self.assertEqual((v['agent'], v['cwd']), ('claude', str(self.dev / 'api-wt-codex')))
 
+    def test_worktree_of_the_project_in_the_tab(self):
+        self.repo('api'); self.start('api')
+        self.popup('j', 'Type to find'); self.press('-l', 'api'); self.press('Enter'); self.lands_in('api')
+        self.popup('n', 'New session: NAME'); self.press('-l', 'web --wt'); self.press('Enter'); self.lands_in('web')
+        self.assertEqual(self.record('web')['cwd'], str(self.dev / 'api-wt-web'))
+
     def test_mistake_stays_in_popup_to_correct(self):
         self.repo('api'); self.start()
-        self.popup('j', 'Type to find'); self.press('-l', 'web --folder apy'); self.press('Enter')
+        self.popup('j', 'Type to find'); self.press('-l', 'web --wt --folder apy'); self.press('Enter')
         self.shows('Folder not found')
         self.press('BSpace'); self.press('-l', 'i'); self.press('Enter'); self.lands_in('web')
-        self.assertEqual(self.record('web')['cwd'], str(self.dev / 'api'))
+        self.assertEqual(self.record('web')['cwd'], str(self.dev / 'api-wt-web'))
 
     def test_other_commands_show_their_output(self):
         self.start('api')

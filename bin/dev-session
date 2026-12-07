@@ -16,11 +16,13 @@
   dev-session machine list         registered machines and whether each is reachable
   dev-session --set-root DIR [--machine M]
                                    the machine's project folder (asked for on first use)
+  dev-session paste                run by an iTerm2 key: pastes the copied image or files into
+                                   the session, on whichever machine it runs
   dev-session doctor               check this machine
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, codecs, concurrent.futures, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, threading, time, uuid
+import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -77,7 +79,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -684,6 +686,259 @@ class Parser(argparse.ArgumentParser):
         out += ['', 'Run dev-session --help for every command and option.']
         self.exit(2, '\n'.join(out) + '\n')
 
+# ---------------------------------------------------------------- paste (a key in iTerm2)
+# iTerm2 runs `dev-session paste` as a coprocess: what it prints is typed into the terminal
+# the key was pressed in. So only finished paths go to stdout.
+PASTE_LIMIT = 200 * 1024 * 1024
+PASTE_KEEP_DAYS = 7
+PASTE_HELP = """dev-session paste is run by a key in iTerm2, not typed. To set the key up, in iTerm2:
+  Settings > Keys > Key Bindings > +, press the key (e.g. Cmd+Shift+V), choose "Run Coprocess", and enter:
+  ~/.local/bin/dev-session paste
+Then copy an image, or files in Finder, and press the key in any session."""
+
+# Files first: for a copied file, Finder also puts its icon on the clipboard.
+CLIPBOARD_JS = """ObjC.import('AppKit');
+function run(argv) {
+  const pb = argv[1] ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
+  const items = pb.pasteboardItems, files = [];
+  for (let i = 0; i < items.count; i++) {
+    const s = items.objectAtIndex(i).stringForType('public.file-url');
+    if (!s.isNil()) files.push(ObjC.unwrap($.NSURL.URLWithString(s).filePathURL.path));
+  }
+  if (files.length) return JSON.stringify({files: files});
+  let png = pb.dataForType('public.png');
+  if (png.isNil()) {
+    const image = $.NSImage.alloc.initWithPasteboard(pb);
+    if (image.isNil() || image.TIFFRepresentation.isNil()) return '{}';
+    png = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  }
+  return JSON.stringify({image: png.writeToFileAtomically(argv[0], true)});
+}"""
+TTY_SCRIPT = """on run argv
+  tell application id "com.googlecode.iterm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if unique id of s is item 1 of argv then return tty of s
+        end repeat
+      end repeat
+    end repeat
+  end tell
+end run"""
+NOTIFY_SCRIPT = 'on run argv\ndisplay notification (item 1 of argv) with title "dev-session paste"\nend run'
+
+# Unpacks a tar from stdin as $1 and prints where. It appears only when complete (.complete is sent last).
+RECEIVE = ('umask 077; d="$HOME/.cache/dev-session/pasted"; p="$d/$1"; '
+           'mkdir -p "$d" && chmod 700 "$d" && mkdir "$p.part" || exit 1; '
+           "trap 'rm -rf \"$p.part\"' EXIT; trap 'exit 1' HUP INT TERM; "
+           'tar -xof - -C "$p.part" && [ -e "$p.part/.complete" ] && rm "$p.part/.complete" && mv "$p.part" "$p" || exit 1; '
+           "find \"$d\" -mindepth 1 -maxdepth 1 -type d -name 'paste-*' -mtime +%d -exec rm -rf {} + ; "
+           'echo "dev-session-paste:$p"' % (PASTE_KEEP_DAYS - 1))
+
+class PasteError(Exception): pass
+
+def osascript(*args):
+    r = subprocess.run(['osascript', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ''
+
+def processes():
+    """[(pid, name, tty)] of every process in the foreground of a terminal."""
+    out = subprocess.run(['ps', '-axo', 'pid=,pgid=,tpgid=,tty=,ucomm='], capture_output=True, text=True).stdout
+    rows = [line.split(None, 4) for line in out.splitlines()]
+    return [(int(r[0]), r[4].strip(), '/dev/' + r[3]) for r in rows if len(r) == 5 and r[1] == r[2]]
+
+def process_argv(pid):
+    """The exact arguments of a process. ps joins them with spaces, which can't be undone safely."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(1 << 20)          # CTL_KERN, KERN_PROCARGS2
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)): return []
+    raw = buf.raw[:size.value]
+    count = int.from_bytes(raw[:4], sys.byteorder)
+    rest = raw[raw.index(b'\0', 4):].lstrip(b'\0')                                # after the executable's path
+    return [os.fsdecode(x) for x in rest.split(b'\0')[:count]]
+
+def reads_terminal(pid, tty):
+    """Whether pid's input is the terminal. Not so for an ssh that git or an agent runs."""
+    out = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', '0', '-Fn'], capture_output=True, text=True).stdout
+    return 'n' + tty in out.splitlines()
+
+# Other programs that connect a terminal to somewhere else. We can't send files through them.
+ELSEWHERE = {'mosh-client', 'telnet', 'sshpass', 'et', 'tsh', 'docker', 'podman', 'kubectl', 'screen', 'zellij'}
+
+def pane_target(tty, depth=0):
+    """Where the program in terminal tty runs: (tty, None) for this Mac, else (tty, ssh arguments)."""
+    busy = [(pid, name) for pid, name, t in processes()
+            if t == tty and name in ELSEWHERE | {'ssh', 'tmux'} and reads_terminal(pid, tty)]
+    if not busy: return tty, None
+    name, argv = busy[0][1], process_argv(busy[0][0])
+    if len(busy) > 1 or name in ELSEWHERE or not argv or depth > 2:
+        raise PasteError("Can't tell which machine this terminal is on (it runs %s)." % ', '.join(n for _, n in busy))
+    if name == 'ssh': return tty, argv
+    server = []
+    for i, x in enumerate(argv[1:], 1):                                           # tmux -L NAME or -S PATH
+        if x[:2] in ('-L', '-S'): server = [x[:2], x[2:] or ''.join(argv[i + 1:i + 2])]
+        if not x.startswith('-') and argv[i - 1] not in ('-L', '-S', '-f', '-c', '-T'): break
+    for line in tmux_out(*server, 'list-clients', '-F', '#{client_tty} #{pane_tty}').splitlines():
+        client, _, pane = line.partition(' ')
+        if client == tty and pane: return pane_target(pane, depth + 1)
+    raise PasteError("Can't find the tmux pane you are in.")
+
+def ssh_parts(argv):
+    """(options to connect the same way, host, remote command) of an ssh command line."""
+    keep, host, rest = [], None, list(argv[1:])
+    while rest:
+        x = rest[0]
+        if x == '--':
+            rest.pop(0)
+            if host is None and rest: host = rest.pop(0)
+            break
+        if len(x) > 1 and x[0] == '-':
+            rest.pop(0)
+            for i, c in enumerate(x[1:], 2):
+                if c in 'BbcDEeFIiJLlmOoPpQRSWw':                                 # these take a value
+                    value = x[i:] or (rest.pop(0) if rest else '')
+                    if c in 'BbcFIiJlmoPpS': keep += ['-' + c, value]
+                    break
+                if c in '46': keep.append('-' + c)
+        elif host is None: host = rest.pop(0)
+        else: break
+    if not host or host.startswith('-'): raise PasteError("Can't tell which machine this terminal is on.")
+    return keep, host, ' '.join(rest)
+
+def ssh_identity(*args):
+    """What an ssh destination comes down to, so an alias and an address can be compared."""
+    out = subprocess.run(['ssh', '-G', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    v = dict(line.split(' ', 1) for line in out.splitlines() if ' ' in line)
+    return v.get('hostname') and tuple(v.get(k) for k in ('hostname', 'port', 'user', 'proxyjump', 'proxycommand'))
+
+def registered_way(keep, host):
+    """The same machine and account as registered with machine add, whose login works without a
+    password. The terminal may have used an address, and a password typed by hand."""
+    me = ssh_identity(*keep, '--', host)
+    for m in machines().values():
+        if me and ssh_identity('--', m['host']) == me: return [], m['host']
+    return keep, host
+
+def sudo_user(command):
+    """The account a remote command switches to with sudo, or None for the login account.
+    Also None for root, which can read the login account's files."""
+    try: words = shlex.split(command)
+    except ValueError: return None
+    if not words or os.path.basename(words[0]) != 'sudo': return None
+    user, i = 'root', 1
+    while i < len(words) and words[i].startswith('-') and words[i] != '--':
+        x = words[i]; i += 1
+        if x.startswith('--'):
+            if x.startswith('--user='): user = x[7:]
+            elif x == '--user': user = ''.join(words[i:i + 1]); i += 1
+            continue
+        for j, c in enumerate(x[1:], 2):
+            if c in 'CDghpRrTtUu':
+                value = x[j:]
+                if not value: value = ''.join(words[i:i + 1]); i += 1
+                if c == 'u': user = value
+                break
+    if user in ('root', '#0'): return None
+    if not re.fullmatch(r'#?[A-Za-z0-9_][A-Za-z0-9_.-]*', user): raise PasteError("Can't tell which account this terminal uses.")
+    return user
+
+def safe_name(path, used):
+    """The file's name with only characters that need no quoting, different from those used."""
+    name = unicodedata.normalize('NFKD', os.path.basename(path)).encode('ascii', 'ignore').decode()
+    name = re.sub(r'[^A-Za-z0-9._-]+', '-', name).lstrip('.-')
+    stem, ext = os.path.splitext(name)
+    stem, ext = stem[:80] or 'file', ext[:20]
+    name, i = stem + ext, 2
+    while name.lower() in used: name, i = '%s-%d%s' % (stem, i, ext), i + 1
+    used.add(name.lower())
+    return name
+
+def total_size(paths):
+    total = 0
+    for p in paths:
+        if not os.path.isdir(p): total += os.path.getsize(p); continue
+        for d, _, files in os.walk(p): total += sum(os.lstat(os.path.join(d, f)).st_size for f in files)
+    return total
+
+def send(paths, target):
+    """Copy files and folders to the target, all or nothing. Returns their paths there."""
+    paths = [os.path.realpath(p) for p in paths]
+    for p in paths:
+        if not (os.path.isfile(p) or os.path.isdir(p)): raise PasteError('Not a file or folder: ' + p)
+    if total_size(paths) > PASTE_LIMIT:
+        raise PasteError('Too big to paste: the limit is %d MB in all.' % (PASTE_LIMIT >> 20))
+    batch = 'paste-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), uuid.uuid4().hex[:6])
+    argv, where = ['/bin/sh', '-c', RECEIVE, 'sh', batch], 'this Mac'
+    if target:
+        keep, where, command = ssh_parts(target)
+        keep, where = registered_way(keep, where)
+        # ssh uses the first value it is given for an option, so ours win.
+        argv = ['ssh', '-T', '-o', 'BatchMode=yes', *SSH_OPTS, '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
+                '-o', 'ClearAllForwardings=yes', '-o', 'RemoteCommand=none', '-o', 'PermitLocalCommand=no',
+                *keep, '--', where, as_user({'run_as': sudo_user(command)}, shlex.join(['sh', '-c', RECEIVE, 'sh', batch]))]
+    used, names = set(), []
+    def private(info):
+        if not (info.isfile() or info.isdir() or info.issym()): return None       # e.g. a pipe in a folder
+        info.mode = 0o700 if info.isdir() else 0o600
+        info.uid = info.gid = 0; info.uname = info.gname = ''
+        return info
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        try:
+            with tarfile.open(fileobj=p.stdin, mode='w|', format=tarfile.GNU_FORMAT, dereference=False) as tar:
+                for path in paths:
+                    names.append(safe_name(path, used)); tar.add(path, names[-1], filter=private)
+                tar.addfile(tarfile.TarInfo('.complete'))
+            p.stdin.close()
+        except BrokenPipeError:                                                   # it ended early; its exit code says so
+            try: p.stdin.close()
+            except BrokenPipeError: pass
+        except OSError as e:
+            p.kill(); p.wait()
+            raise PasteError('Could not read %s: %s' % (e.filename or 'a file', e.strerror or e)) from None
+        code = p.wait()
+        out.seek(0); err.seek(0)
+        # Login scripts may print too. This is typed into the terminal, so take nothing but a plain path.
+        found = re.findall(r'^dev-session-paste:(/[^\x00-\x1f\x7f-\x9f]*/%s)$' % re.escape(batch), out.read().decode('utf-8', 'replace'), re.M)
+        if code or len(found) != 1:
+            lines = err.read().decode('utf-8', 'replace').strip().splitlines()
+            raise PasteError('Could not copy to %s%s' % (where, ': ' + lines[-1] if lines else '.'))
+    return [found[0] + '/' + n for n in names]
+
+def typed(path):
+    """path as you would type it in a shell."""
+    if re.search(r'[\x00-\x1f\x7f-\x9f]', path): raise PasteError('The name of a file has a line break or control character.')
+    return re.sub(r'([ -~])', lambda m: m[0] if re.match(r'[\w@%+=:,./-]', m[0]) else '\\' + m[0], path)
+
+def drain_input():
+    # iTerm2 copies the terminal's output to us, and the terminal freezes if nobody reads it.
+    try:
+        while os.read(0, 65536): pass
+    except OSError: pass
+
+def paste():
+    if sys.stdout.isatty(): print(PASTE_HELP); return
+    threading.Thread(target=drain_input, daemon=True).start()
+    try:
+        if sys.platform != 'darwin': raise PasteError('This works only on a Mac with iTerm2. Press the key there, in a session on this machine.')
+        session = os.getenv('ITERM_SESSION_ID', '').rpartition(':')[2]
+        tty = osascript('-e', TTY_SCRIPT, session) if session else ''
+        if not tty.startswith('/dev/'): raise PasteError("Can't find the iTerm2 terminal you are in. Use an iTerm2 key that runs this as a coprocess.")
+        target = pane_target(tty)
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, 'image.png')
+            clip = json.loads(osascript('-l', 'JavaScript', '-e', CLIPBOARD_JS, image, os.getenv('DEV_SESSION_PASTEBOARD', '')) or '{}')
+            paths = clip.get('files') or ([image] if clip.get('image') else [])
+            if not paths: raise PasteError('There is no image or file on the clipboard.')
+            if target[1] or clip.get('image'): paths = send(paths, target[1])
+        text = ' '.join(typed(p) for p in paths) + ' '
+        if pane_target(tty) != target: raise PasteError('You changed sessions while copying, so nothing was typed. Press the key again.')
+        sys.stdout.write(text); sys.stdout.flush()
+    except (PasteError, OSError) as e:
+        osascript('-e', NOTIFY_SCRIPT, str(e))
+        raise SystemExit('dev-session paste: %s' % e) from None                   # iTerm2 shows this above the terminal
+
 # ---------------------------------------------------------------- popup (Ctrl+B j and n)
 # A session on another machine replaces this terminal's tmux client, so one tmux never
 # runs inside another. Detaching there (or giving up on a lost connection) comes back here.
@@ -911,6 +1166,9 @@ def main():
     if a.move_tab:
         arrange_tabs(move=a.session, step=-1 if a.move_tab == 'left' else 1); return
 
+    if cmd == 'paste':
+        if args: p.error('paste takes nothing after it: dev-session paste')
+        paste(); return
     if cmd == 'machine':
         what = args[0] if args else ''
         if args == ['list']:

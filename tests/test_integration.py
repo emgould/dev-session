@@ -306,6 +306,50 @@ class Remove(Env):
         self.assertTrue((self.dev / 'api-wt-web/README').exists())
         self.assertIn('web', self.sh('git', 'branch', '--format=%(refname:short)', cwd=api).split())
 
+    def test_rm_removes_the_empty_folder_it_made(self):
+        self.ds('web', '--folder', 'shop/web', '--detach'); work = self.dev / 'shop/web'
+        out = self.ds('rm', 'web', '--yes').stdout
+        self.assertIn('Removed session web and closed it', out); self.assertIn('removed its empty folder %s' % work, out)
+        self.assertFalse(work.exists()); self.assertTrue((self.dev / 'shop').is_dir())   # never a parent
+        self.ds('web', '--detach'); self.ds('stop', 'web', '--yes')
+        self.assertTrue((self.dev / 'web').is_dir())                                     # stop keeps it
+        self.ds('web', '--detach'); self.ds('stop', 'web', '--yes'); self.ds('rm', 'web', '--yes')
+        self.assertFalse((self.dev / 'web').exists())                                    # remembered after a stop
+
+    def test_rm_keeps_folders_with_files_or_made_by_others(self):
+        self.ds('full', '--detach'); (self.dev / 'full/.hidden').touch()
+        self.assertIn('%s is untouched: it has files in it' % (self.dev / 'full'), self.ds('rm', 'full', '--yes').stdout)
+        self.assertTrue((self.dev / 'full/.hidden').exists())
+        (self.dev / 'mine').mkdir(); self.ds('mine', '--detach')
+        self.assertIn('%s is untouched.' % (self.dev / 'mine'), self.ds('rm', 'mine', '--yes').stdout)
+        self.assertTrue((self.dev / 'mine').is_dir())
+        self.ds('older', '--detach'); v = self.record('older'); del v['made_folder']     # a record from before the mark
+        (self.data / 'older.json').write_text(json.dumps(v)); self.ds('rm', 'older', '--yes')
+        self.assertTrue((self.dev / 'older').is_dir())
+
+    def test_rm_keeps_a_folder_in_use(self):
+        self.ds('one', '--detach'); self.ds('two', '--folder', 'one', '--detach'); self.ds('stop', 'two', '--yes')
+        self.assertIn('session two uses it too', self.ds('rm', 'one', '--yes').stdout)
+        self.assertTrue((self.dev / 'one').is_dir())
+        self.ds('base', '--detach'); self.ds('--set-root', str(self.dev / 'base'))       # now the project folder
+        self.assertIn('it holds your projects', self.ds('rm', 'base', '--yes').stdout)
+        self.assertTrue((self.dev / 'base').is_dir())
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can remove any folder')
+    def test_rm_succeeds_when_the_folder_cannot_be_removed(self):
+        self.ds('web', '--folder', 'shop/web', '--detach'); shop = self.dev / 'shop'; shop.chmod(0o555)
+        try: out = self.ds('rm', 'web', '--yes').stdout
+        finally: shop.chmod(0o755)
+        self.assertIn('could not be removed', out); self.assertTrue((shop / 'web').is_dir())
+        self.assertEqual(self.sessions(), set()); self.assertFalse((self.data / 'web.json').exists())
+
+    def test_rm_from_inside_the_session(self):
+        self.ds('other', '--detach'); self.ds('web', '--terminal', '--detach')
+        self.tmux('send-keys', '-t', '=web:', shlex.join([sys.executable, str(BIN), 'rm', 'web', '--yes']), 'Enter')
+        wait_for(lambda: not (self.dev / 'web').exists(), what='the folder to be removed')
+        self.assertEqual(self.sessions(), {'other'}); self.assertFalse((self.data / 'web.json').exists())
+        self.assertEqual(self.order(), ['other'])
+
     def test_rm_asks_first(self):
         self.ds('api', '--detach')
         def answer(text):

@@ -10,7 +10,8 @@
                                    project you are in, or of DIR
   dev-session list                 every session on every machine
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
-  dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later
+  dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
+                                   Its folder goes only if it is empty and dev-session made it
   dev-session machine add          find your other machines and pick one to add
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
@@ -189,6 +190,12 @@ def set_root(path):
     save_root(root)
     print('Project folder on %s: %s' % (os.uname().nodename, root))
 
+def within(path, folder):
+    """path is folder or below it. Compares the folders themselves: one can have two paths (a link or a bind mount)."""
+    path = pathlib.Path(path)
+    if '..' in path.parts: path = path.resolve()
+    return any(os.path.exists(p) and os.path.samefile(p, folder) for p in (path, *path.parents))
+
 def folder_needs_root(a):
     return not a.cwd and not (a.folder and pathlib.Path(a.folder).expanduser().is_absolute())
 
@@ -238,6 +245,7 @@ def requested_folder(a, n=None):
         if not n: raise SystemExit('Folder not found: %s.%s' % (cwd, folder_hint(cwd)))
         try: cwd.mkdir(parents=True)
         except OSError as e: raise SystemExit('Could not make the folder %s: %s' % (cwd, e.strerror)) from None
+        a.made_folder = True
         print('Made the folder %s' % cwd, file=sys.stderr)
     return cwd
 
@@ -258,10 +266,8 @@ def sibling_folder(n):
     v = load(name) if name else None
     if not v: return None
     cwd, root = pathlib.Path(v['cwd']), root_folder()
-    if '..' in cwd.parts: cwd = cwd.resolve()
     if cwd.name != name or not cwd.is_dir() or not root.is_dir(): return None
-    # samefile: the same folder can have two paths (a link or a bind mount).
-    if not any(p.samefile(root) for p in cwd.parents) or cwd.parent.samefile(root): return None
+    if not within(cwd.parent, root) or cwd.parent.samefile(root): return None
     # Not beside a worktree: its neighbours are other worktrees, not projects.
     top, own, common = (git('rev-parse', '--path-format=absolute', o, cwd=cwd)
                         for o in ('--show-toplevel', '--git-dir', '--git-common-dir'))
@@ -272,7 +278,9 @@ def wanted_agent(a):
     return 'claude' if a.claude else 'grok' if a.grok else 'shell' if a.terminal else None
 
 def new_record(n, a):
-    return fresh_record(wanted_agent(a) or 'shell', requested_folder(a, n))
+    v = fresh_record(wanted_agent(a) or 'shell', requested_folder(a, n))
+    if getattr(a, 'made_folder', False): v['made_folder'] = True          # rm may remove it again
+    return v
 
 def git(*args, cwd):
     r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
@@ -378,7 +386,8 @@ def stop(n, yes):
     arrange_tabs()
 
 def rm(n, yes):
-    """Close session n and forget it. Its folder and the agent's conversation are left alone."""
+    """Close session n and forget it. The agent's conversation is left alone, and so is the
+    folder, unless dev-session made it and it is empty."""
     v, live = load(n), exists(n)
     if not v and not live:
         # Stopped sessions can be removed too, so suggest them as well.
@@ -393,10 +402,34 @@ def rm(n, yes):
         cwd = v['cwd'] if v else tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()
         record(n).unlink(missing_ok=True)
         # Before closing it: this may be running inside it.
-        print('Removed session %s%s.' % (n, ' and closed it' if live else '')
-              + (' Its folder was kept: %s' % cwd if cwd and os.path.isdir(cwd) else ''), flush=True)
-        if live: run('tmux', 'kill-session', '-t', '=' + n)
-        arrange_tabs()
+        print('Removed session %s%s.' % (n, ' and closed it' if live else ''), flush=True)
+        pane = os.getenv('TMUX_PANE')
+        inside = live and pane and tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip() == n
+        if inside:
+            # Closing the session ends this process too, so a process of its own does the rest.
+            pid = os.fork()
+            if pid: os.waitpid(pid, 0); return
+            os.setsid()
+        try:
+            if live: run('tmux', 'kill-session', '-t', '=' + n)
+            arrange_tabs()
+            result = remove_made_folder(cwd, v) if cwd and os.path.isdir(cwd) else ''
+            if result and not inside: print(result)
+        finally:
+            if inside: os._exit(0)
+
+def remove_made_folder(cwd, v):
+    """After rm: remove the session's folder if dev-session made it and it is empty. Says what happened."""
+    kept = 'Your folder %s is untouched' % cwd
+    if not (v and v.get('made_folder')): return kept + '.'
+    if (C / 'dev_root').exists() and within(root_folder(), cwd): return kept + ': it holds your projects.'
+    users = [k for k, o in records().items() if within(o['cwd'], cwd)]
+    if users: return '%s: session %s uses it too.' % (kept, users[0])
+    try:
+        if os.listdir(cwd): return kept + ': it has files in it.'
+        os.rmdir(cwd)                                 # never more than an empty folder
+    except OSError as e: return '%s: it could not be removed (%s).' % (kept, e.strerror)
+    return 'Also removed its empty folder %s.' % cwd
 
 def restore():
     """Boot/login hook: rebuild registered sessions as tabs. Agents are never

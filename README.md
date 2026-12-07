@@ -132,6 +132,8 @@ Press **Ctrl+B**, release it, then press:
 
 The footer shows your sessions as tabs, with the current one highlighted; click one to switch. **Ctrl+Shift+Left** and **Ctrl+Shift+Right** move the current tab. New sessions go on the right, and the order is kept after a reboot. If macOS switches desktops instead, use Ctrl+B `h` then `<` or `>`, or turn off *Move left/right a space* in System Settings → Keyboard → Keyboard Shortcuts → Mission Control. The line below shows the folder and Git branch you are in.
 
+If a session is open in several terminals, it is sized for the largest, so opening it on a phone doesn't shrink it on your desktop. The phone shows the part around the cursor.
+
 **Ctrl+B `j`** opens a popup with your sessions on every machine:
 - Type to filter the list, choose with the arrow keys, and press Enter to open the session.
 - Or type any command without `dev-session` in front, such as `api --claude --folder api` or `web-test --claude --wt --folder api`. A mistake stays in the popup so you can correct it. A new session starts on this machine unless you add `--machine M`.

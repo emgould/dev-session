@@ -983,6 +983,17 @@ class PopupKeys(MachineHelpers):
         pos = self.tmux('list-sessions', '-F', '#{@dev-session-tab-pos} #{session_name}').stdout.splitlines()
         self.assertEqual(sorted(pos), ['1 api', '2 base', '3 docs'])
 
+    def test_small_terminal_does_not_shrink_the_window(self):
+        self.start()
+        def width(): return self.tmux('display-message', '-p', '-t', 'base:', '#{window_width}').stdout.strip()
+        wait_for(lambda: width() == '200', what='desktop size')
+        self.outer('new-session', '-d', '-s', 'phone', '-x', '50', '-y', '20',
+                   'env -u TMUX TMUX_TMPDIR=%s tmux attach -t base' % self.sock)
+        wait_for(lambda: len(self.current()) == 2, what='phone attached')
+        self.outer('send-keys', '-t', 'phone', '-l', 'echo from-phone')   # now the most recently used terminal
+        self.shows('from-phone')
+        self.assertEqual(width(), '200')
+
     def test_session_on_another_machine_opens_unnested_and_detach_returns(self):
         self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()
         self.popup('j', 'Type to find'); self.press('-l', 'etl'); self.press('Enter')   # maybe before box has answered

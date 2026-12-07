@@ -120,6 +120,7 @@ Press **Ctrl+B**, release it, then press:
 | Key | Action |
 | --- | --- |
 | `h` | Shortcuts menu |
+| `j` | Open a session on any machine, or type a command |
 | `n` | New session |
 | `Shift+X` | Close session |
 | `s` | Session picker |
@@ -131,6 +132,13 @@ Press **Ctrl+B**, release it, then press:
 
 The footer shows your sessions as tabs, with the current one highlighted; click one to switch. The line below shows the folder and Git branch you are in.
 
+**Ctrl+B `j`** opens a popup with your sessions on every machine:
+- Type to filter the list, choose with the arrow keys, and press Enter to open the session.
+- Or type any command without `dev-session` in front, such as `api --claude --folder api` or `web-test --claude --wt --folder api`. A mistake stays in the popup so you can correct it. A new session starts on this machine unless you add `--machine M`.
+- A session on another machine takes over the terminal instead of opening inside this tmux. Detach from it (Ctrl+B `d`) to come back to the session you left.
+
+**Ctrl+B `n`** takes a name for a new session, with the same options if you want them.
+
 **Cmd+B on a Mac:** terminals don't pass the Command key to tmux, but some can send Ctrl+B when you press Cmd+B:
 - **iTerm2:** Settings → Keys → Key Bindings → **+**, press Cmd+B, choose *Send Hex Code*, enter `0x02`.
 - **Ghostty:** add `keybind = cmd+b=text:\x02` to its config.
@@ -139,6 +147,8 @@ The footer shows your sessions as tabs, with the current one highlighted; click 
 Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
 
 ### From inside Claude Code or Grok
+
+Ctrl+B `j` is the quickest way to switch, and works from any session. You can also ask the agent.
 
 In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 

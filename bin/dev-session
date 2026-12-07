@@ -18,7 +18,7 @@
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, concurrent.futures, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, time, uuid
+import argparse, codecs, concurrent.futures, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, threading, time, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -387,18 +387,20 @@ def install_remote(name, m):
     finally:
         subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], 'rm -f ' + shlex.quote(tarball)], capture_output=True)
 
+def machine_sessions(m):
+    """Machine m's session rows, or None if it is unreachable."""
+    try:
+        r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], remote_command(m, ['list', '--json'])],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
+
 def remote_sessions(ms):
     """{machine name: its session rows, or None if unreachable}, asking every machine at once."""
-    def ask(m):
-        try:
-            r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], remote_command(m, ['list', '--json'])],
-                               capture_output=True, text=True, timeout=20)
-            return json.loads(r.stdout) if r.returncode == 0 else None
-        except (subprocess.TimeoutExpired, ValueError):
-            return None
     if not ms: return {}
     with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
-        return dict(zip(ms, ex.map(ask, ms.values())))
+        return dict(zip(ms, ex.map(machine_sessions, ms.values())))
 
 def forward(m, extra=()):
     """Run this same dev-session command on machine m, in this terminal."""
@@ -408,7 +410,9 @@ def forward(m, extra=()):
         if x == '--machine': skip = True; continue
         if x.startswith('--machine='): continue
         argv.append(x)
-    os.execvp('ssh', ['ssh', *SSH_OPTS, '-t', m['host'], remote_command(m, argv + list(extra))])
+    # Notice a dead connection within a minute instead of hanging.
+    alive = ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4']
+    os.execvp('ssh', ['ssh', *SSH_OPTS, *alive, '-t', m['host'], remote_command(m, argv + list(extra))])
 
 def pick(title, options):
     """Arrow-key menu on the terminal. options: [(label, selectable)].
@@ -613,6 +617,191 @@ class Parser(argparse.ArgumentParser):
         out += ['', 'Run dev-session --help for every command and option.']
         self.exit(2, '\n'.join(out) + '\n')
 
+# ---------------------------------------------------------------- popup (Ctrl+B j and n)
+# A session on another machine replaces this terminal's tmux client, so one tmux never
+# runs inside another. Detaching there (or giving up on a lost connection) comes back here.
+AWAY_SCRIPT = """what=$1 tmux=$2 socket=$3 back=$4; shift 4
+until "$@"; do
+# A dropped connection leaves the other tmux's terminal modes on: full screen, mouse, paste, hidden cursor.
+stty sane; printf '\\033[?1049l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?2004l\\033[?25h\\033[r\\033[0m\\033[999;1H'
+printf '\\n%s: disconnected. Enter: reconnect   q, Enter: go back  ' "$what"
+read -r a || break; [ "$a" = q ] && break
+done
+"$tmux" -S "$socket" attach-session -t "=$back" || exec "$tmux" -S "$socket" attach-session"""
+
+class Popup:
+    """Type to filter the sessions and Enter to open one, or type a dev-session
+    command. new=True (Ctrl+B n): only the typing line, for a new session."""
+    def __init__(self, client, new):
+        self.client, self.new = client, new
+        self.text, self.message, self.key = '', '', None       # key: the highlighted row, None for the first
+        self.ms = {} if new else machines()
+        self.found, self.threads = {}, []
+        self.local = [] if new else local_sessions()
+        for k in self.ms:
+            t = threading.Thread(target=self.ask, args=(k,), daemon=True); t.start(); self.threads.append(t)
+
+    def ask(self, k): self.found[k] = machine_sessions(self.ms[k])
+
+    def sessions(self):
+        """[(name, machine or None, row)], this machine first."""
+        return [(r['name'], None, r) for r in self.local] + \
+               [(r['name'], k, r) for k in self.ms for r in self.found.get(k) or []]
+
+    def rows(self):
+        """What can be chosen now: matching sessions, then the typed text as a command."""
+        t = self.text.strip()
+        hits = [] if ' ' in t else [(n, m, r) for n, m, r in self.sessions() if t.lower() in n.lower()]
+        hits.sort(key=lambda x: x[0] != t)                     # an exact name first
+        return hits + ([(None, None, None)] if t and not self.new else [])
+
+    def index(self, rows):
+        return next((i for i, (n, m, _) in enumerate(rows) if (n, m) == self.key), 0)
+
+    def move(self, step):
+        rows = self.rows()
+        if rows: self.key = rows[max(0, min(len(rows) - 1, self.index(rows) + step))][:2]
+
+    def draw(self, busy=''):
+        width, height = os.get_terminal_size(sys.stdout.fileno())
+        rows = self.rows(); sel = self.index(rows)
+        title = 'New session: NAME, or NAME with options such as --claude --folder DIR' if self.new else \
+                'Type to find a session, or type a command such as: api --claude --folder api'
+        below = [''] + [x for line in self.message.splitlines() for x in (textwrap.wrap(line, width - 2) or [''])] if self.message else []
+        waiting_for = [k for k in self.ms if k not in self.found]
+        away = [k for k in self.ms if k in self.found and self.found[k] is None]
+        notes = [busy] if busy else []
+        if not busy and waiting_for: notes.append('checking %s...' % ', '.join(waiting_for))
+        if away: notes.append('unreachable: ' + ', '.join(away))
+        foot = 'Enter: %s   Esc: close' % ('start' if self.new else 'open   Up/Down: choose') + ''.join('   ' + n for n in notes)
+        below = below[:max(0, height - 5)]
+        room = max(1, height - 4 - len(below))
+        top = max(0, sel - room + 1)
+        names = max([len(n) for n, _, _ in rows if n] or [0])
+        places = max([len(m or 'local') for n, m, _ in rows if n] or [0])
+        lines = ['\x1b[2m%s\x1b[0m' % title[:width - 1], '', '']
+        for i, (n, m, r) in list(enumerate(rows))[top:top + room]:
+            label = 'Run: dev-session ' + self.text.strip() if n is None else \
+                    '%-*s  %-*s  %-6s  %-7s  %s' % (names, n, places, m or 'local', r['agent'], r['state'], r['cwd'])
+            lines.append('%s %s\x1b[0m' % ('\x1b[7m' if i == sel else '', label[:width - 2].ljust(width - 2)))
+        lines += below
+        lines += [''] * (height - 1 - len(lines)) + ['\x1b[2m%s\x1b[0m' % foot[:width - 1]]
+        typed = self.text[-(width - 4):]
+        sys.stdout.write('\x1b[?25l\x1b[H\x1b[2J' + '\r\n'.join(lines) + '\x1b[2;1H> ' + typed + '\x1b[?25h')
+        sys.stdout.flush()
+
+    def choose(self):
+        """Enter. True when the popup is finished."""
+        self.message = ''
+        rows = self.rows()
+        n, m, r = rows[self.index(rows)] if rows else (None, None, None)
+        if n is None: return self.command()
+        if m is None and r['state'] == 'running': return self.open(n, None)
+        return self.start([n], m)
+
+    def command(self):
+        try: argv = shlex.split(self.text)
+        except ValueError: self.message = 'A quote is not closed.'; return False
+        if argv[:1] in (['dev-session'], ['ds'], ['/ds'], ['/dev-session']): argv = argv[1:]
+        if not argv: return False
+        if argv[0] in COMMANDS or argv[0] in ('--set-root', '--help', '-h'): return self.show(argv)
+        n, machine = argv[0], None
+        for i, x in enumerate(argv):
+            if x == '--machine': machine = ' '.join(argv[i + 1:i + 2])
+            elif x.startswith('--machine='): machine = x.split('=', 1)[1]
+        if machine is None and not self.new and not load(n) and not exists(n):
+            if any(t.is_alive() for t in self.threads):        # it may run on a machine that hasn't answered yet
+                self.draw('checking the other machines...')
+                for t in self.threads: t.join()
+                if len(argv) == 1 and self.rows()[0][0] not in (None, n):
+                    self.key = None
+                    self.message = 'These sessions match. Press Enter to open the highlighted one, or choose Run.'
+                    return False
+            where = [k for k, rows in self.found.items() if any(r['name'] == n for r in rows or [])]
+            if len(where) > 1: self.message = '%s runs on %s; add --machine' % (n, ', '.join(where)); return False
+            if where: machine = where[0]; argv += ['--machine', machine]
+            elif len(argv) == 1:
+                try: check_new_name(n, argparse.Namespace(new=False, claude=False, grok=False, folder=None, cwd=None, wt=None, id=None),
+                                    [(k, m) for k, m, _ in self.sessions()])
+                except SystemExit as e: self.message = str(e); return False
+        return self.start(argv, None if machine == 'local' else machine)
+
+    def start(self, argv, machine):
+        """Run a session command detached, then open the session it names."""
+        self.draw('starting...')
+        if machine and not any(x == '--machine' or x.startswith('--machine=') for x in argv): argv = [*argv, '--machine', machine]
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), *argv, *(['--new'] if self.new else []), '--detach'],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        ok = re.search(r'^Session (\S+) running\s*$', r.stdout, re.M)
+        if r.returncode == 0 and ok: return self.open(ok.group(1), machine)
+        noise = ('Pseudo-terminal will not', 'Connection to ')     # ssh -t without a terminal
+        self.message = '\n'.join(x for x in (r.stdout + r.stderr).splitlines() if not x.startswith(noise)).strip() \
+            or 'dev-session failed (code %d)' % r.returncode
+        if not self.new: self.local = local_sessions()
+        return False
+
+    def open(self, n, machine):
+        if machine:
+            tmux = shutil.which('tmux')
+            socket, back = (tmux_out('display-message', '-p', *(['-c', self.client] if self.client else []), x).strip()
+                            for x in ('#{socket_path}', '#{client_session}'))
+            away = ['sh', '-c', AWAY_SCRIPT, 'sh', '%s on %s' % (n, machine), tmux, socket, back,
+                    sys.executable, os.path.abspath(__file__), n, '--machine', machine]
+            r = subprocess.run(['tmux', 'detach-client', *(['-t', self.client] if self.client else []), '-E', shlex.join(away)],
+                               capture_output=True, text=True)
+            self.message = r.stderr.strip()
+            return r.returncode == 0
+        r = subprocess.run(['tmux', 'switch-client', *(['-c', self.client] if self.client else []), '-t', '=' + n],
+                           capture_output=True, text=True)
+        self.message = r.stderr.strip()
+        return r.returncode == 0
+
+    def show(self, argv):
+        """Any other command: run it here, with its questions and output on screen."""
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.cooked)
+        sys.stdout.write('\x1b[H\x1b[2J'); sys.stdout.flush()
+        try:
+            subprocess.run([sys.executable, os.path.abspath(__file__), *argv])
+            input('\nPress Enter to go back. ')
+        except (EOFError, KeyboardInterrupt): pass
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.raw)
+        self.text, self.key = '', None
+        if not self.new: self.local = local_sessions()
+        return False
+
+    def keys(self, data):
+        """Handle typed or pasted input. True when the popup is finished."""
+        for k in re.findall(r'\x1b[\[O][0-9;]*[A-Za-z~]|.', data, re.S):
+            if k in ('\x1b[A', '\x1bOA', '\x10'): self.move(-1)
+            elif k in ('\x1b[B', '\x1bOB', '\x0e'): self.move(1)
+            elif k in ('\r', '\n'):
+                if self.choose(): return True
+            elif k == '\x1b': return True
+            elif k in ('\x7f', '\x08'): self.text, self.key, self.message = self.text[:-1], None, ''
+            elif k == '\x15': self.text, self.key, self.message = '', None, ''
+            elif k.isprintable() and len(k) == 1: self.text, self.key, self.message = self.text + k, None, ''
+        return False
+
+    def main(self):
+        fd = sys.stdin.fileno()
+        self.cooked, self.raw = termios.tcgetattr(fd), termios.tcgetattr(fd)
+        self.raw[3] &= ~(termios.ICANON | termios.ECHO)
+        self.raw[6][termios.VMIN], self.raw[6][termios.VTIME] = 1, 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, self.raw)
+        decode = codecs.getincrementaldecoder('utf-8')('ignore').decode
+        try:
+            while True:
+                seen = len(self.found)
+                self.draw()
+                while not select.select([fd], [], [], 0.1)[0]:
+                    if len(self.found) != seen: seen = len(self.found); self.draw()
+                data = os.read(fd, 4096)
+                if not data: return
+                if data == b'\x1b' and select.select([fd], [], [], 0.05)[0]: data += os.read(fd, 16)   # rest of an arrow key
+                if self.keys(decode(data)): return
+        except KeyboardInterrupt: pass
+        finally: termios.tcsetattr(fd, termios.TCSADRAIN, self.cooked)
+
 def main():
     p = Parser(prog='dev-session', usage='%(prog)s [command] [options]',
                                 description='\n'.join(__doc__.split('\n')[2:]),
@@ -637,10 +826,15 @@ def main():
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
+    p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
+    p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     cmd, args = a.command, a.args
+
+    if a.popup:
+        Popup(a.client, a.popup == 'new').main(); return
 
     if cmd == 'machine':
         what = args[0] if args else ''

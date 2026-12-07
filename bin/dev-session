@@ -25,6 +25,7 @@ C = H / '.config/tmux-session-manager'
 D = pathlib.Path(os.environ.get('DEV_SESSION_DATA', str(H / '.local/share/dev-session')))
 REMOTE_SRC = '.local/share/tmux-session-manager/src'   # relative to the remote user's HOME
 WAITING = '@dev-session-waiting'                       # tmux option on restored agent sessions
+TAB_POS = '@dev-session-tab-pos'                       # tmux option on every session: its place in the tab bar
 # Note: options/display commands take a pane target, where '=NAME' does not
 # resolve; '=NAME:' is the exact-match form that works for every command.
 SSH_OPTS = ['-o', 'ConnectTimeout=8']
@@ -300,6 +301,35 @@ def open_session(n, a, fresh=None):
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
     run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))
     v['enabled'] = True; save(n, v)
+    arrange_tabs(new=n)
+
+def arrange_tabs(new=None, move=None, step=0):
+    """Number the sessions for the tab bar (config/tmux.conf) and save the order.
+    tmux can only list sessions by name. new: a session just created, goes last.
+    move: the id of a session to move by step (-1 left, 1 right) among the running ones."""
+    live = {}
+    for line in tmux_out('list-sessions', '-F', '#{session_id} #{session_name}').splitlines():
+        sid, name = line.split(' ', 1); live[name] = sid
+    p = D / 'tab_order'
+    saved = p.read_text().splitlines() if p.exists() else []
+    # Sessions that are down but not stopped (a reboot) keep their place.
+    keep = set(live) | {k for k, v in records().items() if v.get('enabled', True)}
+    order = [n for n in saved if n in keep]
+    order += sorted(set(live) - set(order), key=lambda n: (n == new, n))
+    tabs = [n for n in order if n in live]
+    ids = [live[n] for n in tabs]
+    if move in ids and 0 <= ids.index(move) + step < len(ids):
+        a, b = (order.index(tabs[ids.index(move) + d]) for d in (0, step))
+        order[a], order[b] = order[b], order[a]
+        tabs = [n for n in order if n in live]
+    D.mkdir(parents=True, exist_ok=True)
+    t = p.with_suffix('.tmp'); t.write_text(''.join(n + '\n' for n in order)); t.replace(p)
+    cmds = []
+    for i, n in enumerate(tabs, 1): cmds += ['set-option', '-t', live[n] + ':', TAB_POS, str(i), ';']
+    # One pass over the sessions per position, then any that have no position yet.
+    tab = '#{E:@dev-session-tab}'
+    bar = ''.join('#{S:#{?#{==:#{%s},%d},%s,}}' % (TAB_POS, i, tab) for i in range(1, len(tabs) + 1))
+    tmux_ok(*cmds, 'set-option', '-g', '@dev-session-tabs', bar + '#{S:#{?%s,,%s}}' % (TAB_POS, tab))
 
 def stop(n, yes):
     if not load(n) and not exists(n):
@@ -310,6 +340,7 @@ def stop(n, yes):
     v = load(n)
     if v: v['enabled'] = False; save(n, v)
     if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
+    arrange_tabs()
 
 def restore():
     """Boot/login hook: rebuild registered sessions as tabs. Agents are never
@@ -328,6 +359,7 @@ def restore():
             run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, placeholder)
             run('tmux', 'set-option', '-t', '=' + n + ':', WAITING, '1')
         count += 1
+    if count: arrange_tabs()
     print('Restored %d session(s); agents were not started.' % count)
 
 def local_sessions():
@@ -828,6 +860,8 @@ def main():
     p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
     p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
+    p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
+    p.add_argument('--session', help=argparse.SUPPRESS)                    # the tmux id of the session to move
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
@@ -835,6 +869,10 @@ def main():
 
     if a.popup:
         Popup(a.client, a.popup == 'new').main(); return
+
+    if a.move_tab:
+        with Lock(): arrange_tabs(move=a.session, step=-1 if a.move_tab == 'left' else 1)
+        return
 
     if cmd == 'machine':
         what = args[0] if args else ''

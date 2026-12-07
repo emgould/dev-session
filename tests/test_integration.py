@@ -10,7 +10,7 @@ These are behaviour/property tests: they assert state (sessions, records,
 files, logged arguments) and wait explicitly on conditions, never on fixed
 sleeps.
 """
-import json, os, pathlib, pty, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+import json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / 'bin' / 'dev-session'
@@ -946,6 +946,42 @@ class PopupKeys(MachineHelpers):
         self.popup('n', 'New session: NAME'); self.press('-l', 'workr'); self.press('Enter'); self.lands_in('workr')
         self.popup('n', 'New session: NAME'); self.press('-l', 'c --claude --folder api'); self.press('Enter'); self.lands_in('c')
         self.assertEqual(self.record('c')['agent'], 'claude')
+
+    def tabs(self, *names):
+        '''Wait until the tab bar shows exactly these sessions, in this order.'''
+        def bar():
+            return self.tmux('display-message', '-p', '-t', 'base:', '#{E:status-format[0]}').stdout
+        wait_for(lambda: re.findall(r'range=session.*?  (\S.*?)  #\[default', bar()) == list(names), what='tabs %s' % (names,))
+        def drawn():
+            rows = [r for r in self.screen().splitlines() if all(n in r for n in names)]
+            return any([r.index(n) for n in names] == sorted(r.index(n) for n in names) for r in rows)
+        wait_for(drawn, what='tabs %s on screen' % (names,))
+
+    def test_move_tabs(self):
+        self.start('docs', 'api')
+        self.tabs('base', 'docs', 'api')                           # new sessions go last, not by name
+        self.press('C-S-Right'); self.tabs('docs', 'base', 'api')
+        self.press('C-S-Right'); self.tabs('docs', 'api', 'base')
+        self.assertEqual(self.current(), ['base'])                 # still in the same session
+        self.press('C-b'); self.press('h'); self.shows('Move tab left'); self.press('<')
+        self.tabs('docs', 'base', 'api')
+        self.press('C-S-Left'); self.tabs('base', 'docs', 'api')
+        self.press('C-S-Left'); self.press('C-S-Right'); self.tabs('docs', 'base', 'api')   # the end is the end
+        self.tmux('new-session', '-d', '-s', 'a,b c'); self.tabs('docs', 'base', 'api', 'a,b c')   # not made by dev-session
+        self.press('C-S-Right'); self.tabs('docs', 'api', 'base', 'a,b c')
+        self.tmux('kill-session', '-t', '=a,b c'); self.tabs('docs', 'api', 'base')
+        self.press('C-S-Left'); self.tabs('docs', 'base', 'api')
+        self.ds('stop', 'docs', '--yes'); self.tabs('base', 'api')
+        self.ds('docs', '--detach'); self.tabs('base', 'api', 'docs')                      # closed, so it starts over
+
+    def test_tab_order_survives_reload_and_reboot(self):
+        self.start('api', 'docs')
+        self.ds('adopt', 'base'); self.press('C-S-Right'); self.tabs('api', 'base', 'docs')
+        self.tmux('source-file', str(ROOT / 'config/tmux.conf')); self.tabs('api', 'base', 'docs')
+        self.kill_server()
+        self.ds('restore')
+        pos = self.tmux('list-sessions', '-F', '#{@dev-session-tab-pos} #{session_name}').stdout.splitlines()
+        self.assertEqual(sorted(pos), ['1 api', '2 base', '3 docs'])
 
     def test_session_on_another_machine_opens_unnested_and_detach_returns(self):
         self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()

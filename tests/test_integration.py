@@ -27,6 +27,8 @@ while [ $i -lt ${#args[@]} ]; do
     *) host="${args[$i]}"; cmd=("${args[@]:$((i+1))}"); break ;;
   esac
 done
+# flaky: a connection with a terminal drops, leaving tmux's terminal modes on, until back-online exists
+if [ "$host" = flaky ] && [ -t 0 ] && [ ! -e "$STUB_LOG/back-online" ]; then printf '\033[?1049h\033[?1000h\033[?1006h\033[?25l'; exit 255; fi
 [ "$host" = unreachable ] && { echo "ssh: connect: no route" >&2; exit 255; }
 if [ -n "$SSH_NEEDS_KEY" ] && [ ! -e "$STUB_LOG/key-copied" ]; then echo "Permission denied" >&2; exit 255; fi
 unset TMUX TMUX_PANE                        # like the real ssh
@@ -175,6 +177,7 @@ class Env(unittest.TestCase):
         env = {k: v for k, v in self.env.items() if k != 'TMUX'}
         def run(*args):
             return subprocess.run([*outer, *args], env=dict(env, TMUX_TMPDIR=str(self.sock)), capture_output=True, text=True)
+        self.outer = run
         self.addCleanup(run, 'kill-server')
         r = run('-f', '/dev/null', 'new-session', '-d', '-s', 'o', '-x', '200', '-y', '30',
                 'env -u TMUX TMUX_TMPDIR=%s tmux attach -t %s' % (self.sock, session))
@@ -951,14 +954,21 @@ class PopupKeys(MachineHelpers):
         self.assertEqual(self.sessions(self.rsock), {'etl'})       # still running there
         self.assertEqual(self.sessions(), {'base'})
 
-    def test_lost_connection_offers_to_go_back(self):
-        self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()
-        self.popup('j', 'Type to find'); self.press('-l', 'etl'); self.press('Enter'); self.lands_in('etl', self.rsock)
-        pid = self.tmux('list-clients', '-F', '#{client_pid}', sock=self.rsock).stdout.strip()
-        os.kill(int(pid), signal.SIGKILL)                          # the connection dies
-        self.shows('disconnected. Enter: reconnect'); self.press('Enter'); self.lands_in('etl', self.rsock)
-        os.kill(int(self.tmux('list-clients', '-F', '#{client_pid}', sock=self.rsock).stdout.strip()), signal.SIGKILL)
-        wait_for(lambda: not self.current(self.rsock), what='second disconnect')
+    def lose_connection(self):
+        self.machines(box='flaky'); self.ds('etl', '--detach', '--machine', 'box'); self.start()
+        self.popup('j', 'Type to find'); self.press('-l', 'etl'); self.press('Enter')
+        self.shows('etl on box: disconnected. Enter: reconnect')
+        flags = self.outer('display-message', '-p', '-t', 'o', '#{alternate_on} #{mouse_any_flag} #{cursor_flag}').stdout.strip()
+        self.assertEqual(flags, '0 0 1')                           # the terminal is usable again
+
+    def test_lost_connection_can_reconnect(self):
+        self.lose_connection()
+        (self.logs / 'back-online').touch()
+        self.press('Enter'); self.lands_in('etl', self.rsock)
+        self.press('C-b'); self.press('d'); self.lands_in('base')
+
+    def test_lost_connection_can_go_back(self):
+        self.lose_connection()
         self.press('-l', 'q'); self.press('Enter'); self.lands_in('base')
 
     def test_mistyped_remote_name_and_unreachable_machine(self):

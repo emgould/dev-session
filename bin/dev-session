@@ -622,6 +622,8 @@ class Parser(argparse.ArgumentParser):
 # runs inside another. Detaching there (or giving up on a lost connection) comes back here.
 AWAY_SCRIPT = """what=$1 tmux=$2 socket=$3 back=$4; shift 4
 until "$@"; do
+# A dropped connection leaves the other tmux's terminal modes on: full screen, mouse, paste, hidden cursor.
+stty sane; printf '\\033[?1049l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?2004l\\033[?25h\\033[r\\033[0m\\033[999;1H'
 printf '\\n%s: disconnected. Enter: reconnect   q, Enter: go back  ' "$what"
 read -r a || break; [ "$a" = q ] && break
 done

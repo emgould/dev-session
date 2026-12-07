@@ -277,8 +277,15 @@ def sibling_folder(n):
 def wanted_agent(a):
     return 'claude' if a.claude else 'grok' if a.grok else 'shell' if a.terminal else None
 
+def new_agent(a, default='shell'):
+    """The agent for a new session. Call it before making a folder or worktree: a missing agent must leave nothing behind."""
+    agent = wanted_agent(a) or default
+    if agent != 'shell': check_executable([agent])
+    return agent
+
 def new_record(n, a):
-    v = fresh_record(wanted_agent(a) or 'shell', requested_folder(a, n))
+    agent = new_agent(a)
+    v = fresh_record(agent, requested_folder(a, n))
     if getattr(a, 'made_folder', False): v['made_folder'] = True          # rm may remove it again
     return v
 
@@ -296,13 +303,15 @@ def open_worktree(src, a):
     if v: cwd, agent = v['cwd'], v['agent']
     elif exists(src): cwd, agent = tmux_out('display-message', '-p', '-t', '=' + src + ':', '#{pane_current_path}').strip(), 'shell'
     else: raise SystemExit(no_session(src, [(k, None) for k in local_names()], a.wt))
-    open_session(w, a, fresh_record(wanted_agent(a) or agent, add_worktree(cwd, w, "%s's folder" % src)))
+    agent = new_agent(a, agent)
+    open_session(w, a, fresh_record(agent, add_worktree(cwd, w, "%s's folder" % src)))
 
 def open_folder_worktree(n, a):
     """Session n in a git worktree of the --folder project, on branch n."""
     if load(n) or exists(n):
         open_session(n, a); return
-    open_session(n, a, fresh_record(wanted_agent(a) or 'shell', add_worktree(requested_folder(a), n, 'Folder')))
+    agent = new_agent(a)
+    open_session(n, a, fresh_record(agent, add_worktree(requested_folder(a), n, 'Folder')))
 
 def add_worktree(cwd, w, what):
     """The worktree beside cwd's repository on branch w, created if needed."""

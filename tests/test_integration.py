@@ -29,6 +29,7 @@ while [ $i -lt ${#args[@]} ]; do
 done
 [ "$host" = unreachable ] && { echo "ssh: connect: no route" >&2; exit 255; }
 if [ -n "$SSH_NEEDS_KEY" ] && [ ! -e "$STUB_LOG/key-copied" ]; then echo "Permission denied" >&2; exit 255; fi
+unset TMUX TMUX_PANE                        # like the real ssh
 HOME="$REMOTE_HOME" TMUX_TMPDIR="$REMOTE_TMUX_TMPDIR" exec sh -c "${cmd[*]}"
 '''
 STUBS = {
@@ -166,6 +167,20 @@ class Env(unittest.TestCase):
         self.sh('git', 'add', '.', cwd=other)
         self.sh('git', 'commit', '-qm', 'change', cwd=other)
         self.sh('git', 'push', '-q', cwd=other)
+
+
+    def attach_in_tmux(self, session):
+        '''Attach to session from a pane of a second tmux server. Returns (screen, press).'''
+        outer = ['tmux', '-L', 'outer']
+        env = {k: v for k, v in self.env.items() if k != 'TMUX'}
+        def run(*args):
+            return subprocess.run([*outer, *args], env=dict(env, TMUX_TMPDIR=str(self.sock)), capture_output=True, text=True)
+        self.addCleanup(run, 'kill-server')
+        r = run('-f', '/dev/null', 'new-session', '-d', '-s', 'o', '-x', '200', '-y', '30',
+                'env -u TMUX TMUX_TMPDIR=%s tmux attach -t %s' % (self.sock, session))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wait_for(lambda: self.tmux('list-clients').stdout.strip(), what='client')
+        return (lambda: run('capture-pane', '-e', '-p', '-t', 'o').stdout), (lambda *keys: run('send-keys', '-t', 'o', *keys))
 
 
 class Sessions(Env):
@@ -830,23 +845,12 @@ class TmuxConfig(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         self.assertIn('dev-session stop', keys['X'])
-        self.assertIn('dev-session %1 --new --detach', keys['n'])
+        self.assertIn('dev-session --popup open', keys['j'])
+        self.assertIn('dev-session --popup new', keys['n'])
         self.assertIn('dev-session stop', keys['h'])
-        self.assertIn('dev-session %1 --new --detach', keys['h'])
+        self.assertIn('dev-session --popup open', keys['h'])
+        self.assertIn('dev-session --popup new', keys['h'])
         self.assertNotIn('send-keys', keys['h'])
-
-    def attach_in_tmux(self, session):
-        '''Attach to session from a pane of a second tmux server. Returns (screen, press).'''
-        outer = ['tmux', '-L', 'outer']
-        env = {k: v for k, v in self.env.items() if k != 'TMUX'}
-        def run(*args):
-            return subprocess.run([*outer, *args], env=dict(env, TMUX_TMPDIR=str(self.sock)), capture_output=True, text=True)
-        self.addCleanup(run, 'kill-server')
-        r = run('-f', '/dev/null', 'new-session', '-d', '-s', 'o', '-x', '200', '-y', '30',
-                'env -u TMUX TMUX_TMPDIR=%s tmux attach -t %s' % (self.sock, session))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        wait_for(lambda: self.tmux('list-clients').stdout.strip(), what='client')
-        return (lambda: run('capture-pane', '-e', '-p', '-t', 'o').stdout), (lambda key: run('send-keys', '-t', 'o', key))
 
     def test_status_bar_marks_active_tab_and_shows_folder_and_branch(self):
         repo = self.repo('my project')
@@ -874,12 +878,94 @@ class TmuxConfig(Env):
 
     def test_new_session_from_inside_tmux_is_registered(self):
         self.tmux('new-session', '-d', '-s', 'host')
-        # What Ctrl+B n runs after the prompt substitutes the name.
+        # What the Ctrl+B n popup runs.
         for name in ('fromkey', 'fromkez', 'lst'):             # close names are not typos here
             r = self.tmux('run-shell', '%s %s %s --new --detach' % (sys.executable, BIN, name))
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(name, self.sessions())
         self.assertEqual(self.record('fromkey')['agent'], 'shell')
+
+
+class PopupKeys(MachineHelpers):
+    '''Ctrl+B j and n, pressed in a real tmux client.'''
+    def start(self, *others):
+        exe = self.home / '.local/bin/dev-session'; exe.parent.mkdir(parents=True)
+        exe.write_text('#!/bin/sh\nexec %s %s "$@"\n' % (sys.executable, BIN)); exe.chmod(0o755)
+        self.tmux('-f', str(ROOT / 'config/tmux.conf'), 'new-session', '-d', '-s', 'base')
+        for name in others: self.ds(name, '--detach')
+        self.screen, self.press = self.attach_in_tmux('base')
+
+    def popup(self, key, ready):
+        self.press('C-b'); self.press(key)
+        wait_for(lambda: ready in self.screen(), what='popup')
+
+    def current(self, sock=None):
+        return self.tmux('list-clients', '-F', '#{client_session}', sock=sock).stdout.split()
+
+    def shows(self, text): wait_for(lambda: text in self.screen(), what=repr(text))
+    def lands_in(self, name, sock=None): wait_for(lambda: self.current(sock) == [name], what='client in ' + name)
+
+    def test_filter_and_open(self):
+        self.start('api', 'docs')
+        self.popup('j', 'Type to find'); self.press('-l', 'doc'); self.shows('Run: dev-session doc')
+        self.press('Enter'); self.lands_in('docs')
+
+    def test_arrow_keys_and_escape(self):
+        self.start('api', 'docs')
+        self.popup('j', 'Type to find'); self.press('Down'); self.press('Enter'); self.lands_in('docs')
+        self.popup('j', 'Type to find'); self.press('Escape')
+        wait_for(lambda: 'Type to find' not in self.screen(), what='popup closed')
+        self.assertEqual(self.current(), ['docs'])
+
+    def test_typed_command_starts_agent_in_worktree(self):
+        self.repo('api'); self.start()
+        self.popup('j', 'Type to find'); self.press('-l', 'codex --claude --wt --folder api'); self.press('Enter')
+        self.lands_in('codex')
+        v = self.record('codex'); self.assertEqual((v['agent'], v['cwd']), ('claude', str(self.dev / 'api-wt-codex')))
+
+    def test_mistake_stays_in_popup_to_correct(self):
+        self.repo('api'); self.start()
+        self.popup('j', 'Type to find'); self.press('-l', 'web --folder apy'); self.press('Enter')
+        self.shows('Folder not found')
+        self.press('BSpace'); self.press('-l', 'i'); self.press('Enter'); self.lands_in('web')
+        self.assertEqual(self.record('web')['cwd'], str(self.dev / 'api'))
+
+    def test_other_commands_show_their_output(self):
+        self.start('api')
+        self.popup('j', 'Type to find'); self.press('-l', 'stop api'); self.press('Enter')
+        self.shows('Stop api? [y/N]'); self.press('-l', 'y'); self.press('Enter')
+        self.shows('Press Enter to go back'); self.assertEqual(self.sessions(), {'base'})
+
+    def test_new_session_popup_takes_any_name_and_options(self):
+        self.repo('api'); self.start('worker')
+        self.popup('n', 'New session: NAME'); self.press('-l', 'workr'); self.press('Enter'); self.lands_in('workr')
+        self.popup('n', 'New session: NAME'); self.press('-l', 'c --claude --folder api'); self.press('Enter'); self.lands_in('c')
+        self.assertEqual(self.record('c')['agent'], 'claude')
+
+    def test_session_on_another_machine_opens_unnested_and_detach_returns(self):
+        self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()
+        self.popup('j', 'Type to find'); self.press('-l', 'etl'); self.press('Enter')   # maybe before box has answered
+        self.lands_in('etl', self.rsock)
+        self.assertEqual(self.current(), [])                       # replaced the local client, not inside it
+        self.press('C-b'); self.press('d'); self.lands_in('base')
+        self.assertEqual(self.sessions(self.rsock), {'etl'})       # still running there
+        self.assertEqual(self.sessions(), {'base'})
+
+    def test_lost_connection_offers_to_go_back(self):
+        self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()
+        self.popup('j', 'Type to find'); self.press('-l', 'etl'); self.press('Enter'); self.lands_in('etl', self.rsock)
+        pid = self.tmux('list-clients', '-F', '#{client_pid}', sock=self.rsock).stdout.strip()
+        os.kill(int(pid), signal.SIGKILL)                          # the connection dies
+        self.shows('disconnected. Enter: reconnect'); self.press('Enter'); self.lands_in('etl', self.rsock)
+        os.kill(int(self.tmux('list-clients', '-F', '#{client_pid}', sock=self.rsock).stdout.strip()), signal.SIGKILL)
+        wait_for(lambda: not self.current(self.rsock), what='second disconnect')
+        self.press('-l', 'q'); self.press('Enter'); self.lands_in('base')
+
+    def test_mistyped_remote_name_and_unreachable_machine(self):
+        self.machines(box='user@box', gone='unreachable'); self.ds('etl-job', '--detach', '--machine', 'box'); self.start()
+        self.popup('j', 'Type to find'); self.shows('etl-job'); self.shows('unreachable: gone')
+        self.press('-l', 'etl-jbo'); self.press('Enter'); self.shows('Did you mean: dev-session etl-job')
+        self.assertEqual(self.sessions(), {'base'})
 
 
 if __name__ == '__main__':

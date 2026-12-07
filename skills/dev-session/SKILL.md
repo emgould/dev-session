@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok] [--folder DIR] | NAME --wt WT | NAME --wt --folder DIR | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -15,7 +15,7 @@ Sessions always run on **this** machine, the one you are running on. Never add `
 
 - **`sessions`:** run `dev-session list` and show the output to the user. It lists every session on every machine. Stop there.
 - **`machine-list` or `machine list`:** run `dev-session machine list` and show the output to the user. Stop there.
-- **Anything else:** the arguments are a dev-session command, e.g. `api --claude --folder api` or `api --wt web-test`. Go to step 3.
+- **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
 - **No arguments:** go to step 2.
 
 ## 2. Ask which session
@@ -25,7 +25,7 @@ Run `dev-session list --json`. It prints this machine's sessions as JSON rows wi
 Ask the user with your multiple-choice question tool:
 - Question: "Which session?"
 - One choice per session. The label is the session name; the description is `agent · state · cwd`.
-- The user can always type their own answer. Tell them in the question that they can type a dev-session command there, e.g. `db --claude --folder db`.
+- The user can always type their own answer. Tell them in the question that they can type a dev-session command there, e.g. `db` or `db --terminal`.
 - If there are more than 4 sessions, show 3 and make the fourth choice "More sessions…". If the user picks it, ask again with the next 3 sessions, and so on.
 - If there are no sessions, skip the question and ask the user for a dev-session command in plain text.
 
@@ -36,8 +36,10 @@ A session they picked is the command `NAME`. Text they typed is the command.
 Run the command on this machine, detached:
 
 ```
-dev-session <command> --machine local --detach
+dev-session <command> --inherit <agent> --machine local --detach
 ```
+
+`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok. If you are neither, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it, and `--wt` uses the project of the tab you are in.
 
 Do not add `--detach` or `--machine local` if the command already has them. If the command has `--machine` with another machine's name, don't run it: tell the user that `/dev-session` only works on this machine and that they can run the command in a terminal instead.
 

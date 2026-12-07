@@ -99,6 +99,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Folders, worktrees, branches and the agent's own history are kept |
+| `dev-session machine add` | Find your other machines and pick one to add |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
 | `dev-session machine list` | Registered machines and whether each is reachable |
 | `dev-session upgrade [--machine all]` | Update this machine, and optionally all the others |
@@ -179,10 +180,13 @@ This works because `dev-session` gives Claude and Grok a conversation ID when it
 From the machine with the repository:
 
 ```bash
-dev-session machine add homeserver me@192.168.1.20
+dev-session machine add                              # find your machines and pick one
+dev-session machine add homeserver me@192.168.1.20   # or give a name and address
 ```
 
-That command does three things:
+The first form lists the machines in your `~/.ssh/config`, on your Tailscale network, and on the local network if they announce SSH (Macs with Remote Login do; many Linux servers don't). Pick one, confirm the username and give it a short name. It only asks those three places and never scans the network, so a machine can be missing: choose *Type an address* for it. SSH has to be on there first: on a Mac, System Settings → General → Sharing → Remote Login; on Linux, install and start `openssh-server`. Without a terminal (scripts, agents) it only prints what it found.
+
+Adding a machine does three things:
 1. It sets up key-based SSH if needed (you type the machine's password once).
 2. It copies this repository to the machine and installs it there. The machine needs no GitHub access.
 3. It registers the machine, so `list` and `--machine homeserver` work.

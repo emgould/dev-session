@@ -11,6 +11,7 @@
   dev-session list                 every session on every machine
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later
+  dev-session machine add          find your other machines and pick one to add
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
   dev-session machine list         registered machines and whether each is reachable
@@ -20,7 +21,7 @@
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, codecs, concurrent.futures, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, threading, time, uuid
+import argparse, codecs, concurrent.futures, difflib, fcntl, getpass, glob, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, threading, time, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -485,12 +486,19 @@ def pick(title, options):
     """Arrow-key menu on the terminal. options: [(label, selectable)].
     Returns the chosen index, or None if cancelled (Esc, q, Ctrl+C)."""
     fd, out = sys.stdin.fileno(), sys.stdout
-    sel = next(i for i, (_, ok) in enumerate(options) if ok)
+    can = [i for i, (_, ok) in enumerate(options) if ok]
+    sel, top = can[0], 0
+    cols, lines = shutil.get_terminal_size()
+    rows = min(len(options), max(1, lines - 3))           # a longer list scrolls
     def draw(again):
-        if again: out.write('\x1b[%dA' % len(options))
-        for i, (label, ok) in enumerate(options):
+        nonlocal top
+        first, last = 0 if sel == can[0] else sel, len(options) - 1 if sel == can[-1] else sel
+        top = max(min(top, first), last - rows + 1)
+        top = max(min(top, sel), sel - rows + 1)
+        if again: out.write('\x1b[%dA' % rows)
+        for i, (label, ok) in list(enumerate(options))[top:top + rows]:
             style = '\x1b[7m' if i == sel else '' if ok else '\x1b[2m'
-            out.write('\r\x1b[2K%s%s%s\x1b[0m\n' % (style, '> ' if i == sel else '  ', label))
+            out.write('\r\x1b[2K%s%s%s\x1b[0m\n' % (style, '> ' if i == sel else '  ', label[:max(1, cols - 3)]))
         out.flush()
     def move(step):
         nonlocal sel
@@ -509,7 +517,7 @@ def pick(title, options):
         while True:
             k = os.read(fd, 1)
             if k == b'\x1b' and select.select([fd], [], [], 0.05)[0]:
-                k += os.read(fd, 8)                       # rest of an arrow-key sequence
+                k += os.read(fd, 2)                       # rest of one arrow key; more may be waiting
             if k in (b'\x1b[A', b'\x1bOA', b'k'): move(-1)
             elif k in (b'\x1b[B', b'\x1bOB', b'j'): move(1)
             elif k in (b'\r', b'\n'): return sel
@@ -571,10 +579,183 @@ def machine_add(name, host, run_as):
     print('Machine %s ready. Try: dev-session list' % name)
 
 
+# ---------------------------------------------------------------- finding machines (machine add)
+# Only asks what already knows: the SSH config, Tailscale, and machines that announce SSH on the
+# local network. Never tries addresses or ports. Names from the network are untrusted: they are
+# used and printed only if they pass HOST_RE, so never as an option or with control characters.
+HOST_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]*')
+USER_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
+CODE_HOSTS = ('github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'dev.azure.com', 'visualstudio.com', 'git.sr.ht')
+TAILSCALE_APP = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+SSH_HINT = ['Not listed? Turn on SSH on that machine first:',
+            '  Mac:   System Settings > General > Sharing > Remote Login',
+            '  Linux: install and start openssh-server']
+
+def listen(argv, seconds, enough=None):
+    """Output of a command that may never exit: what it prints in this many seconds, or until enough(text)."""
+    end, data = time.monotonic() + seconds, b''
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env=dict(os.environ, TAILSCALE_BE_CLI='1'))   # the Mac app's program: be the CLI, don't open the app
+    try:
+        while time.monotonic() < end and not (enough and enough(data.decode(errors='replace'))):
+            if select.select([p.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                more = os.read(p.stdout.fileno(), 65536)
+                if not more: break
+                data += more
+    finally:
+        p.kill(); p.wait(); p.stdout.close()
+    return data.decode(errors='replace')
+
+def host_keys(*hosts):
+    """Names to recognise a machine by: box, box.local and box.tailnet.ts.net are the same one."""
+    keys = set()
+    for h in hosts:
+        h = h.lower().rstrip('.')
+        keys.add(h)
+        if h.endswith(('.local', '.ts.net')): keys.add(h.split('.')[0])
+    return keys - {''}
+
+def ssh_settings(host):
+    """(user, hostname, port) that ssh would use for host. Does not connect."""
+    v = dict(x.split(' ', 1) for x in listen(['ssh', '-G', host], 4).splitlines() if ' ' in x)
+    return v.get('user', ''), v.get('hostname', host), v.get('port', '22')
+
+def config_hosts(path, seen):
+    """Host names in an SSH config file and the files it includes, without patterns."""
+    path = pathlib.Path(path)
+    if path in seen or not path.is_file(): return []
+    seen.add(path); hosts = []
+    for line in path.read_text(errors='replace').splitlines():
+        m = re.match(r'\s*(host|include)(?:\s*=\s*|\s+)(.+)', line, re.I)
+        if not m: continue
+        try: words = shlex.split(m.group(2), comments=True)
+        except ValueError: continue
+        for w in words:
+            if m.group(1).lower() == 'host': hosts.append(w)
+            else:
+                for f in sorted(glob.glob(str(H / '.ssh' / (str(H) + w[1:] if w.startswith('~/') else w)))):
+                    hosts += config_hosts(f, seen)
+    return [h for h in dict.fromkeys(hosts) if HOST_RE.fullmatch(h)]
+
+def find_ssh():
+    hosts = config_hosts(H / '.ssh/config', set())
+    if not hosts: return [], set()
+    with concurrent.futures.ThreadPoolExecutor(16) as ex: settings = list(ex.map(ssh_settings, hosts))
+    return [dict(host=h, user=user, source='SSH config', up=True, keys=host_keys(h, name))
+            for h, (user, name, _) in zip(hosts, settings)
+            if user != 'git' and not any(x == c or x.endswith('.' + c) for x in (h.lower(), name.lower()) for c in CODE_HOSTS)], set()
+
+def find_tailscale():
+    exe = shutil.which('tailscale') or (TAILSCALE_APP if os.access(TAILSCALE_APP, os.X_OK) else None)
+    if not exe: return [], set()
+    v = json.loads(listen([exe, 'status', '--json'], 5) or '{}')
+    if v.get('BackendState') != 'Running': return [], set()
+    def names(d):
+        dns = (d.get('DNSName') or '').rstrip('.')
+        return dns, host_keys(dns, *(d.get('TailscaleIPs') or []))
+    found = []
+    magic = (v.get('CurrentTailnet') or {}).get('MagicDNSEnabled', True)
+    for d in (v.get('Peer') or {}).values():
+        dns, keys = names(d)
+        if d.get('OS') not in ('linux', 'macOS') or d.get('ShareeNode') or dns.endswith('.mullvad.ts.net'): continue
+        host = dns if dns and magic else (d.get('TailscaleIPs') or [''])[0]
+        found.append(dict(host=host, user='', source='Tailscale', up=bool(d.get('Online')), keys=keys))
+    return found, names(v.get('Self') or {})[1]
+
+def find_bonjour():
+    if sys.platform == 'darwin':
+        if not shutil.which('dns-sd'): return [], set()
+        text = listen(['dns-sd', '-Z', '_ssh._tcp', 'local'], 2.5)
+        hosts = {h.rstrip('.') for port, h in re.findall(r'\sSRV\s+\d+\s+\d+\s+(\d+)\s+(\S+)', text) if port == '22'}
+        hosts = sorted(h for h in hosts if HOST_RE.fullmatch(h))
+        def address(h):                                   # to recognise a machine that was added by its address
+            def ips(t): return [x for x in re.findall(r'\sAdd\s.*?\s(\d+\.\d+\.\d+\.\d+)\s', t)
+                                if not x.startswith(('0.', '127.', '169.254.'))]
+            return ips(listen(['dns-sd', '-G', 'v4', h], 1.5, ips))
+        with concurrent.futures.ThreadPoolExecutor(16) as ex: pairs = list(zip(hosts, ex.map(address, hosts)))
+        own = host_keys(*(x + '.local' for x in listen(['scutil', '--get', 'LocalHostName'], 2).split()))
+    else:
+        if not shutil.which('avahi-browse'): return [], set()
+        rows = [x.split(';') for x in listen(['avahi-browse', '-trp', '_ssh._tcp'], 5).splitlines() if x.startswith('=')]
+        pairs, own = [(r[6], [r[7]]) for r in rows if len(r) > 8 and r[8] == '22'], set()
+    return [dict(host=h, user='', source='local network', up=True, keys=host_keys(h, *ips)) for h, ips in pairs], own
+
+def find_machines():
+    """Machines that could be added: dicts with host, user ('' if unknown), sources, up and
+    added (the name it is registered under, or None)."""
+    def safely(find):
+        try: return find()
+        except Exception: return [], set()                # a missing or odd tool must not hide what the others found
+    with concurrent.futures.ThreadPoolExecutor(3) as ex: results = list(ex.map(safely, (find_ssh, find_tailscale, find_bonjour)))
+    node = os.uname().nodename
+    own = host_keys(node, node.split('.')[0], 'localhost', '127.0.0.1', '::1').union(*(o for _, o in results))
+    found = []
+    for c in (c for r, _ in results for c in r):          # SSH config first: its name carries the user's settings
+        if not HOST_RE.fullmatch(c['host']) or c['keys'] & own: continue
+        # Two SSH config names for one machine are kept: they can differ in user or key.
+        same = [f for f in found if f['keys'] & c['keys'] and (c['source'] != 'SSH config')]
+        for f in same:
+            if c['source'] not in f['sources']: f['sources'].append(c['source'])
+            if c['up'] and not f['up']: f['host'], f['up'] = c['host'], True
+            f['keys'] |= c['keys']
+        if not same: found.append(dict(c, sources=[c['source']], added=None))
+    for name, m in machines().items():
+        host = m['host'].rsplit('@', 1)[-1]
+        keys = host_keys(host, ssh_settings(host)[1] if HOST_RE.fullmatch(host) else '')
+        for f in found:
+            if f['keys'] & keys: f['added'] = f['added'] or name
+    return found
+
+def machine_find(run_as):
+    """`machine add` with nothing after it: pick one of the machines we can find and add it.
+    Without a terminal, only list them."""
+    if interactive(): print('Looking for machines (SSH config, Tailscale, local network)...', flush=True)
+    found = find_machines()
+    state = ['already added as %s' % f['added'] if f['added'] else '' if f['up'] else 'offline' for f in found]
+    if not interactive():
+        if not found: print('No machines found.')
+        for f, s in zip(found, state):
+            host = f['host'] if f['user'] else 'USER@' + f['host']
+            print('%s\n  found in: %s\n  %s' % (f['host'], ', '.join(f['sources']), s if s else
+                  'to add it: dev-session machine add NAME %s' % host + (' --run-as ' + shlex.quote(run_as) if run_as else '')
+                  + ('   (logs in as %s)' % f['user'] if USER_RE.fullmatch(f['user']) else '')))
+        print('\nNAME is a short name of your choice' + (', USER the account to log in with' if any(not f['user'] for f in found) else '')
+              + '. Any other address works too: dev-session machine add NAME USER@HOST')
+        print('\n'.join(SSH_HINT)); return
+    width = max([len(f['host']) for f in found] or [0])
+    options = [('%-*s  %s%s' % (width, f['host'], ', '.join(f['sources']), s and '  (%s)' % s), not s) for f, s in zip(found, state)]
+    i = pick('Add which machine?' if found else 'No machines found.',
+             [*options, ('Type an address', True), *((h, False) for h in SSH_HINT)])
+    def ask(prompt, default, problem):
+        while True:
+            answer = input('%s%s: ' % (prompt, default and ' [%s]' % default)).strip() or default
+            wrong = problem(answer)
+            if not wrong: return answer
+            print(wrong)
+    try:
+        if i is None: raise KeyboardInterrupt
+        if i < len(found): host, user, known = found[i]['host'], found[i]['user'], found[i]['user']
+        else:
+            def bad_address(x):
+                u, at, h = x.rpartition('@')
+                return None if HOST_RE.fullmatch(h) and (not at or USER_RE.fullmatch(u)) else 'Type a name or address, such as me@192.168.1.20'
+            user, _, host = ask('Address', '', bad_address).rpartition('@'); known = ''
+        login = ask('Username on ' + host, user or getpass.getuser(), lambda x: None if USER_RE.fullmatch(x) else 'Not a username: %r' % x)
+        taken = {*machines(), 'local', 'all'}
+        first = host if re.fullmatch(r'[\d.]+|.*:.*', host) is None else ''
+        base = re.sub(r'[^A-Za-z0-9_-]+', '-', first.split('.')[0]).strip('-') or 'machine'
+        name = next(n for n in (base + s for s in ['', *('-%d' % k for k in range(2, len(taken) + 3))]) if n not in taken)
+        def bad_name(x):
+            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', x): return 'Use letters, digits, _ and -'
+            return '%s is taken' % x if x in taken else None
+        name = ask('Short name for it', name, bad_name)
+    except (EOFError, KeyboardInterrupt): print(); raise SystemExit('Cancelled; nothing was added.') from None
+    machine_add(name, host if login == known else login + '@' + host, run_as)   # an SSH config name already has its user
+
 def machine_list():
     ms = machines()
     if not ms:
-        print('No machines. Add one with: dev-session machine add NAME HOST [--run-as USER]'); return
+        print('No machines. Find and add one with: dev-session machine add'); return
     with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
         ok = list(ex.map(lambda m: ssh_works(m['host']), ms.values()))
     rows = [dict(name=n, host=m['host'], run_as=m.get('run_as', '-'), state='reachable' if r else 'unreachable')
@@ -917,13 +1098,16 @@ def main():
             machine_list(); return
         if what == 'add' and len(args) == 3:
             machine_add(args[1], args[2], a.run_as); return
+        if args == ['add']:
+            machine_find(a.run_as); return
         if what == 'add':
-            p.error('machine add needs a name and a host: dev-session machine add NAME HOST [--run-as USER]')
+            p.error('machine add needs a name and a host: dev-session machine add NAME HOST [--run-as USER]. '
+                    'To find your machines and pick one: dev-session machine add')
         if what == 'list':
             p.error('machine list takes nothing after it: dev-session machine list')
         p.error(("'machine %s' is not a command.%s" % (what, did_you_mean(what, ['add', 'list'], "'machine %s'"))
                  if what else 'machine needs add or list.')
-                + ' Use: dev-session machine add NAME HOST [--run-as USER] | dev-session machine list')
+                + ' Use: dev-session machine add [NAME HOST] [--run-as USER] | dev-session machine list')
     if cmd == 'upgrade':
         cmd_upgrade(a.machine or 'local'); return
     if cmd == 'list' and a.machine in (None, 'local'):

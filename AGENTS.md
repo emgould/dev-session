@@ -22,6 +22,8 @@ Ask these together in one message, so the user answers once:
    - whether sessions there run as another account (`--run-as USER`);
    - the project folder on that machine.
 
+   If they don't know the address, offer to look: after step 2, run `dev-session machine add` with nothing after it. For you it only prints the machines it finds. Show them the list and ask which to add, and which account to log in with where it says `USER`.
+
 Use these answers in the steps below instead of asking again. If an answer is missing or unclear, ask for it; never fill it in yourself.
 
 ## Steps
@@ -46,7 +48,7 @@ Run `dev-session --set-root DIR` with this machine's project folder. You can't a
 
 Then run a quick test and clean up: `dev-session hello --folder . --detach`, then `dev-session list`, then `dev-session rm hello --yes`.
 
-**4. Add other machines.** Skip this step if the user has none. For each machine they gave you:
+**4. Add other machines.** Skip this step if the user has none. For each machine they gave you, or chose from the list `dev-session machine add` prints (never add one they didn't choose):
 
 1. Run `ssh -o BatchMode=yes HOST true`. If it fails:
    - If `ls ~/.ssh/id_*.pub` finds no key, ask whether to create one (`ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519`).
@@ -72,4 +74,5 @@ Ask them to try these and report anything that goes wrong.
 | What's running? | `dev-session list` |
 | Close a session | Confirm with the user, then `dev-session stop NAME --yes`. `dev-session NAME` continues it later |
 | Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its folder and conversation history are kept |
+| Add another machine | `dev-session machine add` lists the machines it can find. Ask which one, the account and a short name, then follow step 4 |
 | Update everything | `dev-session upgrade --machine all` |

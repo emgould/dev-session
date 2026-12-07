@@ -10,7 +10,7 @@ These are behaviour/property tests: they assert state (sessions, records,
 files, logged arguments) and wait explicitly on conditions, never on fixed
 sleeps.
 """
-import json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+import fcntl, json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / 'bin' / 'dev-session'
@@ -974,6 +974,18 @@ class PopupKeys(MachineHelpers):
         self.ds('stop', 'docs', '--yes'); self.tabs('base', 'api')
         self.ds('docs', '--detach'); self.tabs('base', 'api', 'docs')                      # closed, so it starts over
 
+    def test_quick_presses_move_tabs_in_order_even_while_busy(self):
+        self.start('docs', 'api')
+        done = self.logs / 'moves'
+        (self.home / '.local/bin/dev-session').write_text(          # the first press is slow
+            '#!/bin/sh\n[ "$2" = left ] && sleep 1\n%s %s "$@"\necho "$2" >> %s\n' % (sys.executable, BIN, done))
+        with (self.data / '.lock').open('a') as busy:               # another dev-session is creating a worktree
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            self.press('C-S-Left'); self.press('C-S-Right')
+            wait_for(lambda: done.exists() and len(done.read_text().split()) == 2, what='both moves')
+        self.assertEqual(done.read_text().split(), ['left', 'right'])
+        self.tabs('docs', 'base', 'api')                            # left did nothing: base was first
+
     def test_tab_order_survives_reload_and_reboot(self):
         self.start('api', 'docs')
         self.ds('adopt', 'base'); self.press('C-S-Right'); self.tabs('api', 'base', 'docs')
@@ -982,6 +994,17 @@ class PopupKeys(MachineHelpers):
         self.ds('restore')
         pos = self.tmux('list-sessions', '-F', '#{@dev-session-tab-pos} #{session_name}').stdout.splitlines()
         self.assertEqual(sorted(pos), ['1 api', '2 base', '3 docs'])
+
+    def test_small_terminal_does_not_shrink_the_window(self):
+        self.start()
+        def width(): return self.tmux('display-message', '-p', '-t', 'base:', '#{window_width}').stdout.strip()
+        wait_for(lambda: width() == '200', what='desktop size')
+        self.outer('new-session', '-d', '-s', 'phone', '-x', '50', '-y', '20',
+                   'env -u TMUX TMUX_TMPDIR=%s tmux attach -t base' % self.sock)
+        wait_for(lambda: len(self.current()) == 2, what='phone attached')
+        self.outer('send-keys', '-t', 'phone', '-l', 'echo from-phone')   # now the most recently used terminal
+        self.shows('from-phone')
+        self.assertEqual(width(), '200')
 
     def test_session_on_another_machine_opens_unnested_and_detach_returns(self):
         self.machines(box='user@box'); self.ds('etl', '--detach', '--machine', 'box'); self.start()

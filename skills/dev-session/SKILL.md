@@ -15,7 +15,7 @@ Sessions always run on **this** machine, the one you are running on. Never add `
 
 - **`sessions`:** run `dev-session list` and show the output to the user. It lists every session on every machine. Stop there.
 - **`machine-list` or `machine list`:** run `dev-session machine list` and show the output to the user. Stop there.
-- **`stop NAME` or `rm NAME`:** `stop` closes a session, and its name continues it later. `rm` also forgets it, so its name starts fresh; its folder is kept.
+- **`stop NAME` or `rm NAME`:** `stop` closes a session, and its name continues it later. `rm` also forgets it, so its name starts fresh; its files are kept, and its folder is removed only if it is empty and dev-session made it.
   1. Run `dev-session list --json` and find NAME. If its `state` is `running` or `waiting`, ask the user to confirm, because whatever runs in it is closed. If NAME is the session you are running in, say that this ends your conversation too. If it isn't running or isn't listed, don't ask.
   2. Run `dev-session stop NAME --machine local --yes` or `dev-session rm NAME --machine local --yes` and show the user the result. Stop there; don't switch sessions.
 - **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
@@ -42,7 +42,7 @@ Run the command on this machine, detached:
 dev-session <command> --inherit <agent> --machine local --detach
 ```
 
-`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok. If you are neither, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it, and `--wt` uses the project of the tab you are in.
+`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok. If you are neither, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it (in the project folder, or beside the current session's folder when that is a subfolder named after its session), and `--wt` uses the project of the tab you are in.
 
 Do not add `--detach` or `--machine local` if the command already has them. If the command has `--machine` with another machine's name, don't run it: tell the user that `/dev-session` only works on this machine and that they can run the command in a terminal instead.
 

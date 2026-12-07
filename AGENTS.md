@@ -75,6 +75,6 @@ Ask them to try these and report anything that goes wrong.
 | Start an agent session | `dev-session NAME --claude --folder PROJECT --detach`, then give them `dev-session NAME`. If it says no project folder is set, ask the user which folder holds their projects and run `dev-session --set-root DIR [--machine M]` |
 | What's running? | `dev-session list` |
 | Close a session | Confirm with the user, then `dev-session stop NAME --yes`. `dev-session NAME` continues it later |
-| Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its folder and conversation history are kept |
+| Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its files and conversation history are kept; its folder is removed only if it is empty and dev-session made it |
 | Add another machine | `dev-session machine add` lists the machines it can find. Ask which one, the account and a short name, then follow step 4 |
 | Update everything | `dev-session upgrade --machine all` |

@@ -835,9 +835,46 @@ class TmuxConfig(Env):
         self.assertIn('dev-session %1 --new --detach', keys['h'])
         self.assertNotIn('send-keys', keys['h'])
 
+    def attach_in_tmux(self, session):
+        '''Attach to session from a pane of a second tmux server. Returns (screen, press).'''
+        outer = ['tmux', '-L', 'outer']
+        env = {k: v for k, v in self.env.items() if k != 'TMUX'}
+        def run(*args):
+            return subprocess.run([*outer, *args], env=dict(env, TMUX_TMPDIR=str(self.sock)), capture_output=True, text=True)
+        self.addCleanup(run, 'kill-server')
+        r = run('-f', '/dev/null', 'new-session', '-d', '-s', 'o', '-x', '200', '-y', '30',
+                'env -u TMUX TMUX_TMPDIR=%s tmux attach -t %s' % (self.sock, session))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wait_for(lambda: self.tmux('list-clients').stdout.strip(), what='client')
+        return (lambda: run('capture-pane', '-e', '-p', '-t', 'o').stdout), (lambda key: run('send-keys', '-t', 'o', key))
+
+    def test_status_bar_marks_active_tab_and_shows_folder_and_branch(self):
+        repo = self.repo('my project')
+        self.sh('git', '-C', str(repo), 'switch', '-q', '-c', 'feature-x')
+        self.tmux('-f', str(ROOT / 'config/tmux.conf'), 'new-session', '-d', '-s', 'api')
+        self.tmux('new-session', '-d', '-s', 'docs', '-c', str(repo))
+        screen, _press = self.attach_in_tmux('docs')
+        wait_for(lambda: '48;5;111m  docs  ' in screen(), what='highlighted active tab')
+        self.assertIn('48;5;238m  api  ', screen())
+        wait_for(lambda: 'my project (feature-x)' in screen(), what='folder and branch')
+
+    def test_ctrl_backslash_opens_hides_and_shows_a_terminal(self):
+        self.tmux('-f', str(ROOT / 'config/tmux.conf'), 'new-session', '-d', '-s', 'api')
+        screen, press = self.attach_in_tmux('api')
+        def state(): return self.tmux('display-message', '-p', '-t', 'api:', '#{window_panes} #{window_zoomed_flag} #{pane_at_bottom}').stdout.strip()
+        def panes(): return self.tmux('list-panes', '-t', 'api:', '-F', '#{pane_pid}').stdout.split()
+        press('C-\\'); wait_for(lambda: state() == '2 0 1', what='terminal opened')
+        before = panes()
+        press('C-\\'); wait_for(lambda: state().startswith('2 1'), what='terminal hidden')
+        press('C-\\'); wait_for(lambda: state() == '2 0 1', what='terminal shown again')
+        self.assertEqual(panes(), before)                      # hidden, not restarted
+        press('C-b'); press('h')                               # the menu entry does the same
+        wait_for(lambda: 'Terminal below (Ctrl+\\)' in screen(), what='menu')
+        press('t'); wait_for(lambda: state().startswith('2 1'), what='terminal hidden from the menu')
+
     def test_new_session_from_inside_tmux_is_registered(self):
         self.tmux('new-session', '-d', '-s', 'host')
-        # What Alt+B n runs after the prompt substitutes the name.
+        # What Ctrl+B n runs after the prompt substitutes the name.
         for name in ('fromkey', 'fromkez', 'lst'):             # close names are not typos here
             r = self.tmux('run-shell', '%s %s %s --new --detach' % (sys.executable, BIN, name))
             self.assertEqual(r.returncode, 0, r.stderr)

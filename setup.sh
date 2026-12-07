@@ -45,4 +45,4 @@ if tmux list-sessions >/dev/null 2>&1; then tmux source-file "$HOME/.tmux.conf";
 # Restore registered sessions (agents not started) at login/boot.
 python3 "$src/platform/restore_hook.py"
 echo "Installed. Ensure $HOME/.local/bin is on PATH."
-echo 'Option+B then h opens help. Existing sessions were not stopped.'
+echo 'Ctrl+B then h opens help. Existing sessions were not stopped.'

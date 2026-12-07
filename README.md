@@ -130,7 +130,7 @@ Press **Ctrl+B**, release it, then press:
 
 **Ctrl+\\** on its own opens a terminal below the current pane. Press it again to hide the terminal (whatever runs in it keeps running) and again to show it. Type `exit` in it to close it.
 
-The footer shows your sessions as tabs, with the current one highlighted; click one to switch. The line below shows the folder and Git branch you are in.
+The footer shows your sessions as tabs, with the current one highlighted; click one to switch. **Ctrl+Shift+Left** and **Ctrl+Shift+Right** move the current tab. New sessions go on the right, and the order is kept after a reboot. If macOS switches desktops instead, use Ctrl+B `h` then `<` or `>`, or turn off *Move left/right a space* in System Settings → Keyboard → Keyboard Shortcuts → Mission Control. The line below shows the folder and Git branch you are in.
 
 **Ctrl+B `j`** opens a popup with your sessions on every machine:
 - Type to filter the list, choose with the arrow keys, and press Enter to open the session.

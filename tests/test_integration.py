@@ -423,6 +423,53 @@ class Folders(Env):
             self.ds(name, '--folder', folder, '--detach')
             self.assertEqual(self.record(name)['cwd'], str(path)); self.assertTrue(path.is_dir())
 
+    def without_grok(self):
+        """Take the grok stub away. Returns its place, where it is now, and an environment without any other grok."""
+        stub, away = self.tmp / 'stubs/grok', self.tmp / 'grok-away'
+        stub.rename(away)
+        path = [d for d in self.env['PATH'].split(os.pathsep) if not os.path.exists(os.path.join(d, 'grok'))]
+        return stub, away, dict(self.env, PATH=os.pathsep.join(path))
+
+    def test_missing_agent_leaves_nothing_behind(self):
+        api = self.repo('api')
+        self.ds('api', '--detach')
+        stub, away, env = self.without_grok()
+        def state():
+            return (sorted(p.name for p in self.dev.iterdir()), sorted(p.name for p in self.data.glob('*.json')),
+                    (self.data / 'tab_order').read_text(), self.sessions(),
+                    self.sh('git', 'branch', '--list', cwd=api), self.sh('git', 'worktree', 'list', cwd=api))
+        before = state()
+        commands = (('plain', '--grok'), ('nested', '--grok', '--folder', 'new/deep'), ('inherited', '--inherit', 'grok'),
+                    ('feature', '--grok', '--folder', 'api', '--wt'), ('api', '--grok', '--wt', 'second'))
+        for c in commands:
+            with self.subTest(c):
+                r = self.ds(*c, '--machine', 'local', '--detach', ok=False, env=env)
+                self.assertNotEqual(r.returncode, 0); self.assertIn('Executable not found: grok', r.stderr)
+                self.assertNotIn('Made the folder', r.stderr); self.assertEqual(state(), before)
+        self.ds('shell', '--terminal', '--machine', 'local', '--detach', env=env)       # needs no agent
+        away.rename(stub)
+        for c, name, folder in zip(commands, ('plain', 'nested', 'inherited', 'feature', 'second'),
+                                   ('plain', 'new/deep', 'inherited', 'api-wt-feature', 'api-wt-second')):
+            with self.subTest(c, installed=True):
+                self.ds(*c, '--machine', 'local', '--detach')
+                v = self.record(name); self.assertEqual((v['agent'], v['cwd']), ('grok', str(self.dev / folder)))
+                self.assertTrue((self.dev / folder).is_dir())
+
+    def test_worktree_with_the_source_sessions_agent_missing(self):
+        # --wt takes the agent from the session, not from the options
+        api = self.repo('api')
+        self.ds('api', '--grok', '--detach')
+        self.wait_log('grok', 1)                     # running before its program is moved away
+        stub, away, env = self.without_grok()
+        r = self.ds('api', '--wt', 'second', '--detach', ok=False, env=env)
+        self.assertIn('Executable not found: grok', r.stderr)
+        self.assertFalse((self.dev / 'api-wt-second').exists()); self.assertEqual(self.sh('git', 'branch', '--list', 'second', cwd=api), '')
+        self.assertFalse((self.data / 'second.json').exists())
+        self.assertEqual(self.sessions(), {'api'})                                      # the running one is left alone
+        away.rename(stub)
+        self.ds('api', '--wt', 'second', '--detach')
+        self.assertEqual(self.record('second')['agent'], 'grok')
+
     def test_folder_that_cannot_be_made(self):
         (self.dev / 'file').touch()
         self.assertIn('Could not make the folder', self.ds('file', '--detach', ok=False).stderr)

@@ -94,6 +94,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session NAME --claude` / `--grok` | The same, running Claude Code or Grok |
 | `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path |
 | `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
+| `dev-session NAME --wt --folder DIR` | New session NAME in a Git worktree (branch NAME) of the project in DIR |
 | `dev-session --set-root DIR` | Change the machine's project folder |
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session for good |
@@ -185,6 +186,8 @@ Each machine has a project folder, the folder that holds your projects (for exam
 A new session starts in the project folder. `--folder api` starts it in `~/dev/api` instead (nested paths like `clients/acme` work too), and a full path like `--folder /srv/app` is used as it is. Existing sessions keep their folders.
 
 `dev-session api --wt web-test` finds session `api` on whichever machine runs it and, on that machine, creates a Git worktree of `api`'s repository beside it (`~/dev/api-wt-web-test`) on branch `web-test`, from `api`'s current commit, or checks the branch out if it already exists. It then opens a new session `web-test` there, running the same agent; `api` is left as it is. Running it again just opens `web-test`. Nothing is ever pulled, merged or deleted for you.
+
+To start from a folder instead of a session, leave out the worktree name: `dev-session web-test --claude --wt --folder api` creates the same worktree `~/dev/api-wt-web-test` on branch `web-test` and opens Claude there as session `web-test`. Add `--machine M` to do it on another machine.
 
 ## Files
 

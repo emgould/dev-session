@@ -5,6 +5,8 @@
   dev-session NAME [--claude|--grok] [--folder DIR] [--machine M]
                                    start, attach to, or bring back a session
   dev-session NAME --wt WT         new session WT in a git worktree beside NAME's folder
+  dev-session NAME --wt --folder DIR
+                                   new session NAME in a git worktree of DIR (branch NAME)
   dev-session list                 every session on every machine
   dev-session stop NAME [--yes]    close a session (same as Alt+B Shift+X)
   dev-session machine add NAME HOST [--run-as USER]
@@ -16,7 +18,7 @@
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, concurrent.futures, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, time, uuid
+import argparse, concurrent.futures, difflib, fcntl, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, termios, textwrap, time, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -71,6 +73,69 @@ def load(n):
 def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
+
+COMMANDS = ['list', 'stop', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore']
+
+def similar(word, choices, cutoff=0.6):
+    """Up to 3 choices that look like a typo of word (case ignored)."""
+    lower = {c.lower(): c for c in choices}
+    return [lower[h] for h in difflib.get_close_matches(word.lower(), list(lower), 3, cutoff)]
+
+def did_you_mean(word, choices, fmt='%s'):
+    hits = similar(word, choices)
+    return ' Did you mean %s?' % ' or '.join(fmt % h for h in hits) if hits else ''
+
+def local_names():
+    """Sessions on this machine: running, or registered and not stopped."""
+    names = {k for k, v in records().items() if v.get('enabled', True)}
+    return sorted(names | set(tmux_out('list-sessions', '-F', '#{session_name}').split()))
+
+def no_session(n, where, wt=None):
+    """Error for a missing session n. where: [(session name, machine or None)]."""
+    hits = similar(n, [k for k, _ in where])
+    at = dict(where)
+    msg = 'No session named %s %s.' % (n, 'on any machine' if any(m for _, m in where) else 'on ' + os.uname().nodename)
+    if hits:
+        msg += ' Did you mean %s?' % ' or '.join(h + (' (on %s)' % at[h] if at[h] else '') for h in hits)
+    if wt:
+        msg += ('\n--wt %s makes a worktree of an existing session. For a worktree of a project folder instead: '
+                'dev-session %s --wt --folder DIR' % (wt, wt))
+    return msg
+
+def variant(n, existing):
+    """n is a deliberate variation of an existing name: api2 or api-test beside api, api3 beside api2."""
+    return n.startswith(existing) or re.sub(r'\d+', '#', n) == re.sub(r'\d+', '#', existing)
+
+def check_new_name(n, a, where):
+    """A plain `dev-session NAME` for a session that doesn't exist yet: refuse it
+    if NAME looks like a mistyped command or session, rather than start a new session."""
+    if a.new or a.claude or a.grok or a.folder or a.cwd or a.wt is not None or a.id: return
+    # Stricter than the hints on failed commands: this blocks a name the user may really want.
+    cmds = similar(n, COMMANDS, 0.75)
+    hits = [] if any(variant(n, k) for k, _ in where) else similar(n, [k for k, _ in where], 0.75)
+    if not cmds and not hits: return
+    at = dict(where)
+    lines = ['%s is not a command, and there is no session named %s.' % (n, n) if cmds
+             else 'There is no session named %s.' % n]
+    lines += ['Did you mean: dev-session %s' % c for c in cmds]
+    lines += ['Did you mean: dev-session %s%s' % (h, '   (on %s)' % at[h] if at[h] else '') for h in hits]
+    lines.append('To start a new session named %s anyway, add --claude, --grok or --folder DIR.' % n)
+    raise SystemExit('\n'.join(lines))
+
+def machine_named(name, ms):
+    if name in ms: return ms[name]
+    if not ms:
+        raise SystemExit('Unknown machine: %s. No machines are registered; add one with: '
+                         'dev-session machine add NAME HOST' % name)
+    raise SystemExit('Unknown machine: %s.%s Registered: %s (and local).'
+                     % (name, did_you_mean(name, [*ms, 'local']), ', '.join(sorted(ms))))
+
+def folder_hint(path):
+    parent = path.parent
+    if not parent.is_dir(): return ''
+    names = [d.name for d in parent.iterdir() if d.is_dir() and not d.name.startswith('.')]
+    hits = similar(path.name, names)
+    return ' Did you mean %s?' % ' or '.join(str(parent / h) for h in hits) if hits else ''
 
 class Lock:
     def __enter__(self):
@@ -157,7 +222,7 @@ def fresh_record(agent, cwd):
     return dict(agent=agent, cwd=str(cwd), conversation_id=str(uuid.uuid4()) if agent != 'shell' else None,
                 started_at=time.time(), enabled=True)
 
-def new_record(a):
+def requested_folder(a):
     if a.cwd:
         cwd = pathlib.Path(a.cwd).expanduser()
     elif folder_needs_root(a):
@@ -165,8 +230,14 @@ def new_record(a):
     else:
         cwd = pathlib.Path(a.folder).expanduser()
     if a.folder and not cwd.is_dir():
-        raise SystemExit('Folder not found: %s' % cwd)
-    return fresh_record('claude' if a.claude else 'grok' if a.grok else 'shell', cwd)
+        raise SystemExit('Folder not found: %s.%s' % (cwd, folder_hint(cwd)))
+    return cwd
+
+def wanted_agent(a):
+    return 'claude' if a.claude else 'grok' if a.grok else None
+
+def new_record(a):
+    return fresh_record(wanted_agent(a) or 'shell', requested_folder(a))
 
 def git(*args, cwd):
     r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
@@ -181,10 +252,19 @@ def open_worktree(src, a):
     v = load(src)
     if v: cwd, agent = v['cwd'], v['agent']
     elif exists(src): cwd, agent = tmux_out('display-message', '-p', '-t', '=' + src + ':', '#{pane_current_path}').strip(), 'shell'
-    else: raise SystemExit('No session named %s on %s' % (src, os.uname().nodename))
-    if a.claude or a.grok: agent = 'claude' if a.claude else 'grok'
+    else: raise SystemExit(no_session(src, [(k, None) for k in local_names()], a.wt))
+    open_session(w, a, fresh_record(wanted_agent(a) or agent, add_worktree(cwd, w, "%s's folder" % src)))
+
+def open_folder_worktree(n, a):
+    """Session n in a git worktree of the --folder project, on branch n."""
+    if load(n) or exists(n):
+        open_session(n, a); return
+    open_session(n, a, fresh_record(wanted_agent(a) or 'shell', add_worktree(requested_folder(a), n, 'Folder')))
+
+def add_worktree(cwd, w, what):
+    """The worktree beside cwd's repository on branch w, created if needed."""
     top = git('rev-parse', '--show-toplevel', cwd=cwd)
-    if not top: raise SystemExit("%s's folder %s is not in a git repository" % (src, cwd))
+    if not top: raise SystemExit('%s %s is not in a git repository' % (what, cwd))
     top = pathlib.Path(top)
     path = top.parent / (top.name + '-wt-' + w)
     if not path.exists():
@@ -197,13 +277,13 @@ def open_worktree(src, a):
         def common(d): return git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=d)
         if common(path) is None or common(path) != common(top):
             raise SystemExit('%s exists and is not a worktree of %s' % (path, top))
-    open_session(w, a, fresh_record(agent, path))
+    return path
 
 def open_session(n, a, fresh=None):
     """Start, bring back, or just find session n. Returns when it is live.
     fresh: the record for n if it has to be created (default: from the options)."""
     v = load(n)
-    wanted = 'claude' if a.claude else 'grok' if a.grok else None
+    wanted = wanted_agent(a)
     if v and wanted and v['agent'] != wanted:
         raise SystemExit('%s is a %s session; stop it and choose another name' % (n, v['agent']))
     if exists(n):
@@ -222,6 +302,9 @@ def open_session(n, a, fresh=None):
     v['enabled'] = True; save(n, v)
 
 def stop(n, yes):
+    if not load(n) and not exists(n):
+        raise SystemExit(no_session(n, [(k, None) for k in local_names()])
+                         + ' If it runs on another machine, add --machine M.')
     if not yes and input('Stop %s? [y/N] ' % n).lower() != 'y':
         return
     v = load(n)
@@ -368,7 +451,7 @@ def pick(title, options):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         out.write('\x1b[?25h'); out.flush()
 
-def choose_machine(n):
+def choose_machine(n, a):
     """`dev-session NAME` typed in a terminal without --machine: open NAME on the
     machine that already runs it, or ask where to start it if it is new, whatever runs in it.
     Returns when the session should be opened on this machine."""
@@ -376,6 +459,8 @@ def choose_machine(n):
     if not ms or load(n) or exists(n): return
     found = remote_sessions(ms)
     where = [k for k, rows in found.items() if rows and any(r.get('name') == n for r in rows)]
+    if not where:
+        check_new_name(n, a, [(r['name'], k) for k, rows in found.items() for r in rows or []])
     stay = ['--machine', 'local']                         # the other machine must not ask again
     if len(where) == 1: forward(ms[where[0]], stay)
     names = where or list(ms)
@@ -486,12 +571,50 @@ def cmd_upgrade(target):
     m = machines()
     names = list(m) if target == 'all' else [] if target == 'local' else [target]
     for name in names:
-        if name not in m: raise SystemExit('Unknown machine: ' + name)
+        machine_named(name, m)
         print('--- upgrading %s ---' % name, flush=True)
         install_remote(name, m[name])
 
+EXAMPLES = {   # option: [(command, note)]
+    '--claude': [('dev-session api --claude --folder api', '')],
+    '--grok': [('dev-session api --grok --folder api', '')],
+    '--folder': [('dev-session api --claude --folder api', 'DIR is relative to the project folder, or a full path')],
+    '--wt': [('dev-session api --wt web-test', 'new session web-test in a worktree of session api'),
+             ('dev-session web-test --wt --folder api', 'new session web-test in a worktree of the api folder')],
+    '--machine': [('dev-session api --claude --folder api --machine homeserver', '')],
+    '--set-root': [('dev-session --set-root ~/dev', '')],
+    '--run-as': [('dev-session machine add homeserver me@homeserver --run-as root', '')],
+    '--id': [('dev-session set-id api --id CONVERSATION_ID', '')],
+}
+
+class Parser(argparse.ArgumentParser):
+    """Errors that say what to type instead of only how argparse failed."""
+    def error(self, message):
+        opts = [o for act in self._actions for o in act.option_strings
+                if o.startswith('--') and act.help is not argparse.SUPPRESS]
+        out = ['dev-session: ' + message]
+        named = re.findall(r'--[a-z-]+', message)
+        if message.startswith('unrecognized arguments:'):
+            for word in message.split(':', 1)[1].split():
+                guess = ('-' + word) if ('-' + word) in opts else \
+                    next(iter(difflib.get_close_matches(word.split('=')[0], opts, 1, 0.6)), None)
+                if guess:
+                    out.append('Did you mean %s instead of %s?' % (guess, word))
+                    named.append(guess)
+        if 'not allowed with argument' in message:
+            out.append('Choose one agent: --claude or --grok.')
+        examples = [e for o in dict.fromkeys(named) for e in EXAMPLES.get(o, [])]
+        if examples:
+            width = max(len(c) for c, _ in examples) + 3
+            out += ['', 'For example:'] + [('  ' + c.ljust(width) + (note and '(%s)' % note)).rstrip()
+                                           for c, note in examples]
+        if not examples:
+            out += ['', 'Usage:', textwrap.indent(textwrap.dedent(__doc__.split('\n', 2)[2]).rstrip(), '  ')]
+        out += ['', 'Run dev-session --help for every command and option.']
+        self.exit(2, '\n'.join(out) + '\n')
+
 def main():
-    p = argparse.ArgumentParser(prog='dev-session', usage='%(prog)s [command] [options]',
+    p = Parser(prog='dev-session', usage='%(prog)s [command] [options]',
                                 description='\n'.join(__doc__.split('\n')[2:]),
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('command', nargs='?', help=argparse.SUPPRESS)
@@ -501,7 +624,9 @@ def main():
     agent.add_argument('--grok', action='store_true', help='run Grok')
     p.add_argument('--folder', metavar='DIR', help="start a new session in DIR: relative to the machine's project "
                    'folder, or a full path')
-    p.add_argument('--wt', metavar='WT', help="new session WT in a git worktree (branch WT) beside NAME's folder")
+    p.add_argument('--wt', metavar='WT', nargs='?', const='',
+                   help="new session WT in a git worktree (branch WT) beside NAME's folder; without WT, "
+                   'new session NAME in a git worktree (branch NAME) of --folder')
     p.add_argument('--machine', metavar='M', help='run on a registered machine (default: where NAME already '
                    'runs; a new session asks)')
     p.add_argument('--yes', action='store_true', help='do not ask for confirmation')
@@ -511,26 +636,32 @@ def main():
     p.add_argument('--cwd', help=argparse.SUPPRESS)
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Alt+B n: NAME is not a typo
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     cmd, args = a.command, a.args
 
     if cmd == 'machine':
+        what = args[0] if args else ''
         if args == ['list']:
             machine_list(); return
-        if len(args) != 3 or args[0] != 'add':
-            p.error('usage: dev-session machine add NAME HOST [--run-as USER] | dev-session machine list')
-        machine_add(args[1], args[2], a.run_as); return
+        if what == 'add' and len(args) == 3:
+            machine_add(args[1], args[2], a.run_as); return
+        if what == 'add':
+            p.error('machine add needs a name and a host: dev-session machine add NAME HOST [--run-as USER]')
+        if what == 'list':
+            p.error('machine list takes nothing after it: dev-session machine list')
+        p.error(("'machine %s' is not a command.%s" % (what, did_you_mean(what, ['add', 'list'], "'machine %s'"))
+                 if what else 'machine needs add or list.')
+                + ' Use: dev-session machine add NAME HOST [--run-as USER] | dev-session machine list')
     if cmd == 'upgrade':
         cmd_upgrade(a.machine or 'local'); return
     if cmd == 'list' and a.machine in (None, 'local'):
         cmd_list(a.json); return
 
     if a.machine not in (None, 'local'):
-        m = machines().get(a.machine)
-        if not m: raise SystemExit('Unknown machine: %s (add it with: dev-session machine add)' % a.machine)
-        forward(m)
+        forward(machine_named(a.machine, machines()))
 
     if a.set_root is not None:
         if cmd: p.error('use --set-root on its own, optionally with --machine')
@@ -545,19 +676,19 @@ def main():
         with Lock(): restore()
         return
     if cmd == 'stop':
-        if len(args) != 1: p.error('usage: dev-session stop NAME [--yes]')
+        if len(args) != 1: p.error('stop needs one session name: dev-session stop NAME [--yes]')
         valid(args[0])
         with Lock(): stop(args[0], a.yes)
         return
     if cmd == 'set-id':
-        if len(args) != 1 or not a.id: p.error('usage: dev-session set-id NAME --id ID')
+        if len(args) != 1 or not a.id: p.error('set-id needs a session name and --id: dev-session set-id NAME --id ID')
         with Lock():
             v = load(args[0])
-            if not v: raise SystemExit('Not a registered session: ' + args[0])
+            if not v: raise SystemExit('Not a registered session: %s.%s' % (args[0], did_you_mean(args[0], list(records()))))
             v['conversation_id'] = a.id; save(args[0], v)
         return
     if cmd == 'adopt':
-        if len(args) != 1: p.error('usage: dev-session adopt NAME [--claude|--grok] [--id ID]')
+        if len(args) != 1: p.error('adopt needs one session name: dev-session adopt NAME [--claude|--grok] [--id ID]')
         n = args[0]; valid(n)
         with Lock():
             if not exists(n): raise SystemExit('Session not running: ' + n)
@@ -566,21 +697,44 @@ def main():
             save(n, dict(agent='claude' if a.claude else 'grok' if a.grok else 'shell', cwd=cwd,
                          conversation_id=a.id, started_at=time.time(), enabled=True))
         return
-    if args: p.error('unexpected arguments: ' + ' '.join(args))
+    if args:
+        cmds = similar(cmd, COMMANDS)
+        if cmds:
+            p.error('%s is not a command. Did you mean: %s?'
+                    % (cmd, ' or '.join('dev-session %s %s' % (c, ' '.join(args)) for c in cmds)))
+        p.error('unexpected words after %s: %s. A session name is one word, and options start with --.'
+                % (cmd, ' '.join(args)))
     n = cmd; valid(n)
-    if a.wt is not None:
+    if a.wt and a.wt != n and a.folder:
+        p.error("--wt %s makes a worktree of session %s's project, so --folder can't be used with it. "
+                'For a worktree of a folder, name the session once: dev-session %s --wt --folder %s'
+                % (a.wt, n, a.wt, a.folder))
+    if a.wt in ('', n):
+        if not a.folder and not (load(n) or exists(n)):
+            p.error('--wt without a name needs --folder (the project to make a worktree of)')
+        if a.machine is None and not a.detach and interactive():
+            choose_machine(n, a)
+        if folder_needs_root(a) and not load(n) and not exists(n):
+            root_folder(ask=interactive())        # ask before taking the lock
+        with Lock(): open_folder_worktree(n, a)
+    elif a.wt is not None:
         valid(a.wt)
         if a.machine is None and not (load(n) or exists(n)):
             ms = machines()
-            where = [k for k, rows in remote_sessions(ms).items() if rows and any(r.get('name') == n for r in rows)]
-            if not where: raise SystemExit('No session named %s on any machine' % n)
+            found = remote_sessions(ms)
+            where = [k for k, rows in found.items() if rows and any(r.get('name') == n for r in rows)]
+            if not where:
+                raise SystemExit(no_session(n, [(k, None) for k in local_names()]
+                                            + [(r['name'], k) for k, rows in found.items() for r in rows or []], a.wt))
             if len(where) > 1: raise SystemExit('%s runs on %s; add --machine' % (n, ', '.join(where)))
             forward(ms[where[0]], ['--machine', 'local'])
         with Lock(): open_worktree(n, a)
         n = a.wt
     else:
+        if not load(n) and not exists(n):
+            check_new_name(n, a, [(k, None) for k in local_names()])
         if a.machine is None and not a.detach and interactive():
-            choose_machine(n)
+            choose_machine(n, a)
         if folder_needs_root(a) and not load(n) and not exists(n):
             root_folder(ask=interactive())        # ask before taking the lock
         with Lock(): open_session(n, a)

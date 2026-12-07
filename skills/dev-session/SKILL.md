@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok] [--folder DIR] | NAME --wt WT | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok] [--folder DIR] | NAME --wt WT | NAME --wt --folder DIR | sessions | machine-list]"
 disable-model-invocation: true
 ---
 

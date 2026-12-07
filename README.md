@@ -115,7 +115,7 @@ Session names use letters, digits, `_` and `-`.
 
 ### Keyboard
 
-Press **Option+B** (or Ctrl+B), release it, then press:
+Press **Ctrl+B**, release it, then press:
 
 | Key | Action |
 | --- | --- |
@@ -127,7 +127,16 @@ Press **Option+B** (or Ctrl+B), release it, then press:
 | `c` | New window |
 | `d` | Detach. Everything keeps running |
 
-The green footer shows your sessions as tabs; click one to switch. On a Mac, set your terminal's Option key to send Meta/Escape, or use Ctrl+B.
+**Ctrl+\\** on its own opens a terminal below the current pane. Press it again to hide the terminal (whatever runs in it keeps running) and again to show it. Type `exit` in it to close it.
+
+The footer shows your sessions as tabs, with the current one highlighted; click one to switch. The line below shows the folder and Git branch you are in.
+
+**Cmd+B on a Mac:** terminals don't pass the Command key to tmux, but some can send Ctrl+B when you press Cmd+B:
+- **iTerm2:** Settings → Keys → Key Bindings → **+**, press Cmd+B, choose *Send Hex Code*, enter `0x02`.
+- **Ghostty:** add `keybind = cmd+b=text:\x02` to its config.
+- **Apple Terminal** can't do this; use Ctrl+B.
+
+Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
 
 ### From inside Claude Code or Grok
 
@@ -205,7 +214,7 @@ The project used to be called tmux-session-manager. The config, install and serv
 
 | Problem | Fix |
 | --- | --- |
-| Option+B types a character | Set Option to Meta/Escape in your terminal, or use Ctrl+B |
+| Option+B types `∫` | Use Ctrl+B, or set Option to Meta/Escape in your terminal |
 | `dev-session: command not found` | Add `~/.local/bin` to your PATH |
 | A machine shows `unreachable` | Check `ssh HOST` works, then run `machine add` again. If it only works at home, see [Tailscale](#reach-your-machines-from-anywhere-with-tailscale) |
 | `Executable not found: claude` | Install Claude Code on that machine and sign in |

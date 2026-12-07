@@ -8,7 +8,7 @@
   dev-session NAME --wt --folder DIR
                                    new session NAME in a git worktree of DIR (branch NAME)
   dev-session list                 every session on every machine
-  dev-session stop NAME [--yes]    close a session (same as Alt+B Shift+X)
+  dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X)
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
   dev-session machine list         registered machines and whether each is reachable
@@ -636,7 +636,7 @@ def main():
     p.add_argument('--cwd', help=argparse.SUPPRESS)
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Alt+B n: NAME is not a typo
+    p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()

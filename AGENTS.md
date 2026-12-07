@@ -44,7 +44,7 @@ Keep this folder. Upgrades and new machines are installed from it, so don't use 
 
 Run `dev-session --set-root DIR` with this machine's project folder. You can't answer the prompt that would otherwise ask them on first use.
 
-Then run a quick test and clean up: `dev-session hello --detach`, then `dev-session list`, then `dev-session stop hello --yes`.
+Then run a quick test and clean up: `dev-session hello --folder . --detach`, then `dev-session list`, then `dev-session rm hello --yes`.
 
 **4. Add other machines.** Skip this step if the user has none. For each machine they gave you:
 
@@ -70,5 +70,6 @@ Ask them to try these and report anything that goes wrong.
 | --- | --- |
 | Start an agent session | `dev-session NAME --claude --folder PROJECT --detach`, then give them `dev-session NAME`. If it says no project folder is set, ask the user which folder holds their projects and run `dev-session --set-root DIR [--machine M]` |
 | What's running? | `dev-session list` |
-| Close a session | Confirm with the user, then `dev-session stop NAME --yes` |
+| Close a session | Confirm with the user, then `dev-session stop NAME --yes`. `dev-session NAME` continues it later |
+| Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its folder and conversation history are kept |
 | Update everything | `dev-session upgrade --machine all` |

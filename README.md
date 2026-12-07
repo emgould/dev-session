@@ -97,7 +97,8 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session NAME --wt` | New session NAME in a Git worktree (branch NAME) of the project you are in. Add `--folder DIR` for another project |
 | `dev-session --set-root DIR` | Change the machine's project folder |
 | `dev-session list` | Every session on every machine: running, waiting or offline |
-| `dev-session stop NAME` | Close a session for good |
+| `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
+| `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Folders, worktrees, branches and the agent's own history are kept |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
 | `dev-session machine list` | Registered machines and whether each is reachable |
 | `dev-session upgrade [--machine all]` | Update this machine, and optionally all the others |
@@ -158,6 +159,7 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 - **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in.
 - **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
+- **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 

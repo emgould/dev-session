@@ -10,7 +10,7 @@ These are behaviour/property tests: they assert state (sessions, records,
 files, logged arguments) and wait explicitly on conditions, never on fixed
 sleeps.
 """
-import json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+import fcntl, json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / 'bin' / 'dev-session'
@@ -973,6 +973,18 @@ class PopupKeys(MachineHelpers):
         self.press('C-S-Left'); self.tabs('docs', 'base', 'api')
         self.ds('stop', 'docs', '--yes'); self.tabs('base', 'api')
         self.ds('docs', '--detach'); self.tabs('base', 'api', 'docs')                      # closed, so it starts over
+
+    def test_quick_presses_move_tabs_in_order_even_while_busy(self):
+        self.start('docs', 'api')
+        done = self.logs / 'moves'
+        (self.home / '.local/bin/dev-session').write_text(          # the first press is slow
+            '#!/bin/sh\n[ "$2" = left ] && sleep 1\n%s %s "$@"\necho "$2" >> %s\n' % (sys.executable, BIN, done))
+        with (self.data / '.lock').open('a') as busy:               # another dev-session is creating a worktree
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            self.press('C-S-Left'); self.press('C-S-Right')
+            wait_for(lambda: done.exists() and len(done.read_text().split()) == 2, what='both moves')
+        self.assertEqual(done.read_text().split(), ['left', 'right'])
+        self.tabs('docs', 'base', 'api')                            # left did nothing: base was first
 
     def test_tab_order_survives_reload_and_reboot(self):
         self.start('api', 'docs')

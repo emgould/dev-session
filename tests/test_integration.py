@@ -10,7 +10,7 @@ These are behaviour/property tests: they assert state (sessions, records,
 files, logged arguments) and wait explicitly on conditions, never on fixed
 sleeps.
 """
-import fcntl, json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+import fcntl, importlib.machinery, importlib.util, json, os, pathlib, pty, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / 'bin' / 'dev-session'
@@ -1301,6 +1301,226 @@ class PopupKeys(MachineHelpers):
         self.popup('j', 'Type to find'); self.shows('etl-job'); self.shows('unreachable: gone')
         self.press('-l', 'etl-jbo'); self.press('Enter'); self.shows('Did you mean: dev-session etl-job')
         self.assertEqual(self.sessions(), {'base'})
+
+
+
+PASTE_RUNNER = '''
+import importlib.machinery, importlib.util, json, os, sys
+loader = importlib.machinery.SourceFileLoader('ds', os.environ['DS_BIN'])
+ds = importlib.util.module_from_spec(importlib.util.spec_from_loader('ds', loader)); loader.exec_module(ds)
+def table(): return json.load(open(os.environ['STUB_LOG'] + '/processes.json'))       # [[name, tty, argv, reads the terminal]]
+sys.platform = 'darwin'
+ds.processes = lambda: [(i, p[0], p[1]) for i, p in enumerate(table())]
+ds.process_argv = lambda i: table()[i][2]
+ds.reads_terminal = lambda i, tty: table()[i][3]
+ds.PASTE_LIMIT = int(os.environ.get('PASTE_LIMIT', ds.PASTE_LIMIT))
+sys.argv = ['dev-session', 'paste']; ds.main()
+'''
+OSASCRIPT = LOG + '''
+case "$*" in
+  *NSPasteboard*) [ -e "$STUB_LOG/clip.png" ] && cp "$STUB_LOG/clip.png" "$5"; cat "$STUB_LOG/clip.json" ;;
+  *"display notification"*) printf '%s' "$3" > "$STUB_LOG/notified" ;;
+  *com.googlecode.iterm2*) [ "$3" = GUID ] && echo /dev/key-tty ;;
+esac
+'''
+# Runs the remote command as another home, like the main stub, after noise such as a login script makes.
+PASTE_SSH = '''#!/usr/bin/env bash
+for last; do :; done
+if [ "$1" = -G ]; then
+  port=22; [ "$2" = -p ] && port=$3
+  case "$last" in alias) last=user@10.0.0.1 ;; esac
+  printf 'user %s\\nhostname %s\\nport %s\\n' "${last%%@*}" "${last#*@}" "$port"; exit
+fi
+''' + LOG.split('\n', 1)[1] + '''
+[ -n "$SSH_FAILS" ] && { echo "Permission denied (publickey)." >&2; exit 255; }
+echo "Welcome to the server"
+[ -n "$SSH_SWITCH" ] && cp "$SSH_SWITCH" "$STUB_LOG/processes.json"
+if [ -n "$SSH_CUTS" ]; then head -c "$SSH_CUTS" | HOME="$REMOTE_HOME" sh -c "$last"; exit $?; fi
+HOME="$REMOTE_HOME" exec sh -c "$last"
+'''
+
+
+class Paste(Env):
+    '''dev-session paste, as iTerm2 runs it: input and output are pipes, and what it prints gets typed.'''
+    def setUp(self):
+        super().setUp()
+        for name, body in (('osascript', OSASCRIPT), ('ssh', PASTE_SSH)):
+            p = self.tmp / 'stubs' / name; p.write_text(body); p.chmod(0o755)
+        (self.tmp / 'runner.py').write_text(PASTE_RUNNER)
+        self.pane()
+        self.docs = self.tmp / 'my docs'; self.docs.mkdir()
+
+    def pane(self, *rows):
+        '''What runs in the terminal where the key is pressed. rows: (name, argv[, reads the terminal[, tty]])'''
+        rows = [[r[0], r[3] if len(r) > 3 else '/dev/key-tty', r[1], r[2] if len(r) > 2 else True] for r in rows]
+        (self.logs / 'processes.json').write_text(json.dumps(rows))
+
+    def ssh(self, *args): self.pane(('bash', ['bash', 'wrapper']), ('ssh', ['ssh', *args]))
+    def copy_image(self, data=b'\x89PNG image'):
+        (self.logs / 'clip.png').write_bytes(data); (self.logs / 'clip.json').write_text('{"image": true}')
+    def copy_files(self, *paths): (self.logs / 'clip.json').write_text(json.dumps({'files': [str(p) for p in paths]}))
+    def file(self, name, text='x'):
+        p = self.docs / name; p.write_text(text); return p
+
+    def paste(self, **env):
+        r = subprocess.run([sys.executable, str(self.tmp / 'runner.py')], capture_output=True, text=True, timeout=60, input='screen output\n',
+                           env=dict(self.env, DS_BIN=str(BIN), **dict({'ITERM_SESSION_ID': 'w0t1p0:GUID'}, **env)), cwd=self.home)
+        self.assertEqual(r.returncode == 0, bool(r.stdout), r.stderr)                # a path, or an error: never both
+        self.assertNotIn('Traceback', r.stderr)
+        return r.stdout
+
+    def refused(self, why, **env):
+        self.assertEqual(self.paste(**env), '')
+        self.assertIn(why, (self.logs / 'notified').read_text())
+
+    def pasted(self, home=None):
+        d = (home or self.rhome) / '.cache/dev-session/pasted'
+        return sorted(d.iterdir()) if d.exists() else []
+
+    def test_image_to_the_machine_in_the_terminal(self):
+        self.copy_image(); self.ssh('-t', '-o', 'ServerAliveInterval=15', 'user@box', 'sudo -i')
+        out = self.paste()
+        self.assertTrue(out.endswith('/image.png ')); path = pathlib.Path(out.strip())
+        self.assertRegex(out, r'^[A-Za-z0-9_./ -]+$'); self.assertEqual(path.parent.parent, self.rhome / '.cache/dev-session/pasted')
+        self.assertEqual(path.read_bytes(), b'\x89PNG image')
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (path, path.parent, path.parent.parent)], [0o600, 0o700, 0o700])
+        self.assertEqual([p.name for p in path.parent.iterdir()], ['image.png'])
+        self.assertEqual(self.pasted(self.home), []); self.assertEqual(self.log('sudo'), [])   # root can read the login account's file
+
+    def test_connects_the_way_the_terminal_did(self):
+        self.copy_image()
+        self.ssh('-tp', '2222', '-L', '8080:localhost:80', '-i', '/keys/a b', '-o', 'ProxyCommand=nc $(touch x) %h', 'box', '-l', 'me', '--', 'tmux', 'attach')
+        self.assertTrue(self.paste())
+        argv = self.log('ssh')[0]; host = argv.index('--'); self.assertEqual(argv[host + 1], 'box')
+        self.assertEqual(argv[host - 8:host], ['-p', '2222', '-i', '/keys/a b', '-o', 'ProxyCommand=nc $(touch x) %h', '-l', 'me'])
+        self.assertNotIn('8080:localhost:80', argv); self.assertIn('BatchMode=yes', argv)
+
+    def test_registered_machine_is_reached_the_registered_way(self):
+        self.copy_image(); cfg = self.home / '.config/tmux-session-manager/machines.json'
+        cfg.write_text(json.dumps({'other': {'host': 'user@10.0.0.2'}, 'box': {'host': 'alias', 'run_as': 'root'}}))
+        def host(*args):
+            (self.logs / 'ssh.log').unlink(missing_ok=True); self.ssh(*args); self.assertTrue(self.paste())
+            argv = self.log('ssh')[0]; return argv[argv.index('--') + 1]
+        self.assertEqual(host('-t', 'user@10.0.0.1', 'sudo -i'), 'alias')               # the alias has the key
+        self.assertEqual(host('you@10.0.0.1'), 'you@10.0.0.1')                           # another account
+        self.assertEqual(host('-p', '2222', 'user@10.0.0.1'), 'user@10.0.0.1')           # maybe another machine
+
+    def test_account_from_sudo(self):
+        self.copy_image()
+        for command in ('sudo -H -u dev -- sh -lc x', 'sudo -iu dev', 'sudo --user=dev tmux attach'):
+            (self.logs / 'sudo.log').unlink(missing_ok=True)
+            self.ssh('-t', 'user@box', command); self.assertTrue(self.paste()); self.assertEqual(self.log('sudo')[0][:4], ['-H', '-u', 'dev', '--'])
+        self.ssh('user@box', "sudo -u 'x;touch pwned' sh"); self.refused('which account')
+
+    def test_files_go_before_the_icon_and_all_arrive(self):
+        self.copy_image(); self.copy_files(self.file('Q3 report (final).pdf', 'one'), self.file('.env', 'two'), self.file('Env', 'three'), self.file("it's $(x).txt", 'four'))
+        self.ssh('box')
+        paths = self.paste().split(); self.assertEqual([pathlib.Path(p).read_text() for p in paths], ['one', 'two', 'three', 'four'])
+        self.assertEqual([os.path.basename(p) for p in paths], ['Q3-report-final-.pdf', 'env', 'Env-2', 'it-s-x-.txt'])
+        self.assertTrue(set(self.paste().split()).isdisjoint(paths))                  # again: nothing is overwritten
+        self.assertEqual(len(self.pasted()), 2)
+
+    def test_folder(self):
+        d = self.docs / 'my project'; (d / 'src').mkdir(parents=True); (d / 'src/a b.txt').write_text('deep'); os.mkfifo(d / 'pipe')
+        self.copy_files(d); self.ssh('box')
+        path = pathlib.Path(self.paste().strip()); self.assertEqual(path.name, 'my-project')
+        self.assertEqual((path / 'src/a b.txt').read_text(), 'deep'); self.assertFalse((path / 'pipe').exists())
+
+    def test_on_this_mac(self):
+        f = self.file("it's a file.txt"); self.copy_files(f, self.file('b.txt'))
+        out = self.paste()
+        self.assertEqual(shlex.split(out), [str(f), str(self.docs / 'b.txt')])        # the originals, escaped
+        self.assertEqual((self.pasted(self.home), self.log('ssh')), ([], []))
+        (self.docs / 'b\nc').write_text(''); self.copy_files(self.docs / 'b\nc'); self.refused('line break')
+        self.copy_image(); path = pathlib.Path(self.paste().strip())
+        self.assertEqual((path.read_bytes(), path.parent), (b'\x89PNG image', self.pasted(self.home)[0]))
+
+    def test_ssh_run_by_a_program_is_not_the_terminal(self):
+        self.copy_files(self.file('a.txt')); self.pane(('claude', ['claude']), ('ssh', ['ssh', 'git@host', 'git-upload-pack'], False))
+        self.assertIn('a.txt', self.paste()); self.assertEqual(self.log('ssh'), [])
+
+    def test_unsure_where_the_terminal_is(self):
+        self.copy_image()
+        self.pane(('mosh-client', ['mosh-client', 'x'])); self.refused("Can't tell which machine")
+        self.pane(('ssh', ['ssh', 'a']), ('ssh', ['ssh', 'b'])); self.refused("Can't tell which machine")
+        self.pane(('ssh', [])); self.refused("Can't tell which machine")
+        self.pane(('tmux', ['tmux', 'attach'])); self.refused("Can't find the tmux pane")
+        self.refused("Can't find the iTerm2 terminal", ITERM_SESSION_ID='w0t0p0:OTHER')
+        self.assertEqual((self.log('ssh'), self.pasted()), ([], []))
+
+    def test_pane_of_a_local_tmux(self):
+        self.tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'base'); self.attach_in_tmux('base')
+        client, pane = self.tmux('list-clients', '-F', '#{client_tty} #{pane_tty}').stdout.split()
+        stub = self.tmp / 'stubs/osascript'; stub.write_text(stub.read_text().replace('/dev/key-tty', client))
+        self.copy_files(self.file('a.txt'))
+        tmux = ('tmux', ['tmux', 'attach', '-t', 'base'], True, client)
+        self.pane(tmux); self.assertIn('my\\ docs/a.txt', self.paste())
+        self.pane(tmux, ('ssh', ['ssh', 'box'], True, pane)); self.assertIn(str(self.rhome), self.paste())
+        self.pane(tmux, ('ssh', ['ssh', 'box'], True, '/dev/other-pane')); self.assertIn('my\\ docs/a.txt', self.paste())
+
+    def test_nothing_is_typed_after_changing_sessions(self):
+        self.copy_image(); self.ssh('other'); other = self.logs / 'other.json'; (self.logs / 'processes.json').rename(other)
+        self.ssh('box'); self.refused('You changed sessions', SSH_SWITCH=str(other))
+
+    def test_failures_leave_nothing_behind(self):
+        (self.logs / 'clip.json').write_text('{}'); self.ssh('box'); self.refused('no image or file')
+        self.copy_files(self.file('a.txt', 'a' * 5000), self.file('b.txt', 'b' * 50000))
+        self.refused('Permission denied', SSH_FAILS='1')
+        self.refused('Could not copy to box', SSH_CUTS='5632')       # cut between files, where tar may see no error
+        self.refused('Could not copy to box', SSH_CUTS='20000')
+        self.refused('Too big', PASTE_LIMIT='50000')
+        self.copy_files(self.docs / 'a.txt', self.docs / 'gone.txt'); self.refused('Not a file or folder')
+        self.assertEqual(self.pasted(), [])
+
+    def test_old_pastes_are_removed_and_nothing_else(self):
+        d = self.rhome / '.cache/dev-session/pasted'; day = 86400
+        for name, age in (('paste-old', 8), ('paste-new', 5), ('mine', 30)):
+            (d / name).mkdir(parents=True); (d / name / 'f').touch(); os.utime(d / name, (time.time() - age * day,) * 2)
+        (d / 'paste-file').touch(); os.utime(d / 'paste-file', (time.time() - 30 * day,) * 2)
+        self.copy_image(); self.ssh('box'); self.assertTrue(self.paste())
+        self.assertEqual([p.name for p in self.pasted() if not p.name.startswith('paste-2')], ['mine', 'paste-file', 'paste-new'])
+
+    def test_typed_in_a_terminal_or_on_linux(self):
+        master, slave = pty.openpty(); self.addCleanup(os.close, master)
+        subprocess.run([sys.executable, str(BIN), 'paste'], env=self.env, stdin=subprocess.DEVNULL, stdout=slave, check=True)
+        self.assertIn(b'Run Coprocess', os.read(master, 4096)); os.close(slave)
+        if sys.platform != 'darwin':
+            self.assertIn('only on a Mac', self.ds('paste', ok=False).stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'reads macOS processes')
+    def test_reads_real_processes(self):
+        # The real ssh, "connected" to a command that never answers. No network is used.
+        argv = ['ssh', '-F', '/dev/null', '-o', "ProxyCommand=sh -c  'cat > /dev/null'", 'box', 'sudo -i', '']
+        pid, master = pty.fork()
+        if pid == 0: os.execv('/usr/bin/ssh', argv)
+        self.addCleanup(os.close, master); self.addCleanup(os.waitpid, pid, 0); self.addCleanup(os.kill, pid, signal.SIGKILL)
+        loader = importlib.machinery.SourceFileLoader('ds', str(BIN))
+        ds = importlib.util.module_from_spec(importlib.util.spec_from_loader('ds', loader)); loader.exec_module(ds)
+        row = wait_for(lambda: next((p for p in ds.processes() if p[0] == pid and p[1] == 'ssh'), None), what='ssh')
+        self.assertEqual(ds.process_argv(pid), argv)
+        self.assertTrue(ds.reads_terminal(pid, row[2])); self.assertFalse(ds.reads_terminal(pid, '/dev/ttysXXX'))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'reads a macOS clipboard')
+    def test_reads_a_real_clipboard(self):
+        # A clipboard of its own, never the user's.
+        name = 'dev-session-test-' + uuid.uuid4().hex
+        loader = importlib.machinery.SourceFileLoader('ds', str(BIN))
+        ds = importlib.util.module_from_spec(importlib.util.spec_from_loader('ds', loader)); loader.exec_module(ds)
+        def js(body): return subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', "ObjC.import('AppKit'); const pb = $.NSPasteboard.pasteboardWithName('%s');" % name + body],
+                                            check=True, capture_output=True, text=True)
+        def read(to): return json.loads(subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', ds.CLIPBOARD_JS, str(to), name],
+                                                       check=True, capture_output=True, text=True).stdout)
+        self.addCleanup(js, 'pb.releaseGlobally')
+        a, b, out = self.file('é (1).txt'), self.file('b.txt'), self.tmp / 'out.png'
+        image = "const im = $.NSImage.alloc.initWithSize($.NSMakeSize(4, 4)); im.lockFocus; $.NSColor.redColor.set; $.NSRectFill($.NSMakeRect(0, 0, 4, 4)); im.unlockFocus;"
+        item = ("function item(p) { const i = $.NSPasteboardItem.alloc.init; i.setStringForType($.NSURL.fileURLWithPath(p).absoluteString, 'public.file-url');"
+                " i.setDataForType(im.TIFFRepresentation, 'public.tiff'); return i; } pb.clearContents; pb.writeObjects($([%s]));")
+        js(image + item % ', '.join('item(%s)' % json.dumps(str(p)) for p in (a, b)))
+        files = read(out)['files']; self.assertEqual(len(files), 2); self.assertFalse(out.exists())
+        self.assertTrue(os.path.samefile(files[0], a) and os.path.samefile(files[1], b))   # macOS may spell é differently
+        js(image + "pb.clearContents; pb.setDataForType(im.TIFFRepresentation, 'public.tiff');")
+        self.assertEqual(read(out), {'image': True}); self.assertEqual(out.read_bytes()[:8], b'\x89PNG\r\n\x1a\n')
+        js("pb.clearContents; pb.setStringForType('text', 'public.utf8-plain-text');"); self.assertEqual(read(out), {})
 
 
 if __name__ == '__main__':

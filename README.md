@@ -95,6 +95,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path. Without it, DIR is NAME. The folder is made if it doesn't exist |
 | `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
 | `dev-session NAME --wt` | New session NAME in a Git worktree (branch NAME) of the project you are in. Add `--folder DIR` for another project |
+| `dev-session paste` | Run by an iTerm2 key: [paste images and files](#paste-images-and-files-iterm2-on-a-mac) into a session on any machine |
 | `dev-session --set-root DIR` | Change the machine's project folder |
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
@@ -149,6 +150,26 @@ If a session is open in several terminals, it is sized for the largest, so openi
 - **Apple Terminal** can't do this; use Ctrl+B.
 
 Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
+
+### Paste images and files (iTerm2 on a Mac)
+
+Cmd+V pastes only text, and an agent on another machine can't see your Mac's clipboard. One iTerm2 key fixes both: it copies what is on the clipboard to the machine your session runs on (Mac or Linux) and types its path there.
+
+Set it up once: iTerm2 → Settings → Keys → Key Bindings → **+**, press the key you want (e.g. Cmd+Shift+V), choose *Run Coprocess*, and enter:
+
+```
+~/.local/bin/dev-session paste
+```
+
+Then copy an image (Cmd+Ctrl+Shift+4 copies a screenshot), or files or folders in Finder (Cmd+C), press the key in a session, and write your question after the path.
+
+- **Where files go:** `~/.cache/dev-session/pasted` on the session's machine, readable only by that account. Copies older than 7 days are removed the next time you paste there. In a session on this Mac, files aren't copied: you get their own paths.
+- **Limits:** 200 MB at a time, and nothing is typed unless everything arrived. Links inside folders stay links.
+- **Which machine:** the one your terminal is connected to with `ssh`, also from inside a local tmux. If it can't tell (for example with mosh), it says so and copies nothing. If you used `ssh` again from that machine to a third one, it can't see that, and the files go to the first.
+- **Login:** it connects by itself, so the machine needs key login. Machines added with `machine add` have it.
+- **Problems** are shown as a notification, and by iTerm2 above the terminal.
+
+In Claude Code on this Mac, Ctrl+V pastes an image without any setup.
 
 ### From inside Claude Code or Grok
 

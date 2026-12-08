@@ -76,5 +76,6 @@ Ask them to try these and report anything that goes wrong.
 | What's running? | `dev-session list` |
 | Close a session | Confirm with the user, then `dev-session stop NAME --yes`. `dev-session NAME` continues it later |
 | Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its files and conversation history are kept; its folder is removed only if it is empty and dev-session made it |
+| Move a Claude session to another machine | Run `dev-session move NAME --to MACHINE </dev/null` (`--to local` for this one). It shows what would be moved and stops. Show the user, and after they confirm run it again with `--yes --detach`. The code is not copied: the project must already be there |
 | Add another machine | `dev-session machine add` lists the machines it can find. Ask which one, the account and a short name, then follow step 4 |
 | Update everything | `dev-session upgrade --machine all` |

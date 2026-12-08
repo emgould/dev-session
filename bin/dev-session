@@ -1272,17 +1272,23 @@ def move_compare(q, _):
     newest = next(iter(claude_files(q['cid'])), None)
     return dict(older=all(older_copy(size, sha, newest) for size, sha in q['copies']))
 
+def conversation_open(cid):
+    """An agent is running with this conversation. The tmux server doesn't count: its command line
+    stays that of the first session it started."""
+    out = subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout
+    return any(re.search(r'--(resume|session-id) ' + cid, x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
+
 def move_send(q, _):
     """Source: close the session and send its conversation. The record stays, so the session can be continued here."""
     n, cid = q['name'], q['cid']
     with Lock():
         v = load(n)
         if not v or v.get('conversation_id') != cid: raise SystemExit('%s changed in the meantime.' % n)
-        if exists(n): run('tmux', 'kill-session', '-t', '=' + n, stdout=subprocess.DEVNULL)
+        if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
         arrange_tabs()
     # Claude may still be writing its last lines.
     deadline = time.monotonic() + 15
-    while re.search(r'--(resume|session-id) ' + cid, subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout):
+    while conversation_open(cid):
         if time.monotonic() > deadline: raise SystemExit('Claude still has the conversation open.')
         time.sleep(0.1)
     f = tempfile.TemporaryFile()

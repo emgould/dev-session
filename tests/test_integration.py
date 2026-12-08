@@ -69,12 +69,14 @@ def wait_for(cond, timeout=10.0, what='condition'):
 class Env(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='ds-')).resolve()
+        self.addCleanup(self.remove_all)                  # added first, so it runs after every other cleanup
         self.home = self.tmp / 'home'
         self.rhome = self.tmp / 'rhome'
         self.dev = self.tmp / 'dev'
         self.logs = self.tmp / 'logs'
         stubs = self.tmp / 'stubs'
         self.sock, self.rsock = self.tmp / 's', self.tmp / 'r'
+        self.socks = [self.sock, self.rsock]              # folders of the tmux servers to stop at the end
         for d in (self.home, self.rhome, self.dev, self.logs, stubs, self.sock, self.rsock):
             d.mkdir()
         for name, body in STUBS.items():
@@ -95,10 +97,14 @@ class Env(unittest.TestCase):
             cfg = home / '.config/tmux-session-manager'; cfg.mkdir(parents=True)
             (cfg / 'dev_root').write_text(str(root) + '\n')
 
-    def tearDown(self):
-        for sock in (self.sock, self.rsock):
-            subprocess.run(['tmux', 'kill-server'], env=dict(self.env, TMUX_TMPDIR=str(sock)), capture_output=True)
+    def remove_all(self):
+        for sock in getattr(self, 'socks', ()): self.stop_server(sock)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def stop_server(self, sock):
+        """Stop the tmux server in folder sock. Always by its socket: if the folder in TMUX_TMPDIR
+        doesn't exist, tmux uses /tmp instead, and kill-server stops the user's own server."""
+        subprocess.run(['tmux', '-S', str(sock / ('tmux-%d' % os.getuid()) / 'default'), 'kill-server'], capture_output=True)
 
     # helpers
     def ds(self, *args, ok=True, exe=None, env=None, cwd=None):
@@ -141,7 +147,7 @@ class Env(unittest.TestCase):
         (d / (cid + '.jsonl')).write_text('{}\n')
 
     def kill_server(self):
-        self.tmux('kill-server')
+        self.stop_server(self.sock)
         wait_for(lambda: not self.sessions(), what='server exit')
 
     def root(self, home):
@@ -182,7 +188,7 @@ class Env(unittest.TestCase):
 
     def attach_in_tmux(self, session):
         '''Attach to session from a pane of a second tmux server. Returns (screen, press).'''
-        outer = ['tmux', '-L', 'outer']
+        outer = ['tmux', '-S', str(self.sock / 'outer')]
         env = {k: v for k, v in self.env.items() if k != 'TMUX'}
         def run(*args):
             return subprocess.run([*outer, *args], env=dict(env, TMUX_TMPDIR=str(self.sock)), capture_output=True, text=True)
@@ -1180,7 +1186,7 @@ class Move(MachineHelpers):
         cfg = self.home2 / '.config/tmux-session-manager'
         for d in (cfg, self.home2 / 'dev', self.sock2): d.mkdir(parents=True)
         (cfg / 'dev_root').write_text(str(self.home2 / 'dev') + '\n')
-        self.addCleanup(lambda: subprocess.run(['tmux', 'kill-server'], env=dict(self.env, TMUX_TMPDIR=str(self.sock2)), capture_output=True))
+        self.socks.append(self.sock2)
         # ssh-fault (a shell script in the logs folder) can break a connection; $cmd is the remote command.
         ssh = SSH.replace('unset TMUX TMUX_PANE', '[ "$host" = user@second ] && { REMOTE_HOME=%s; REMOTE_TMUX_TMPDIR=%s; }\n'
                           '[ -e "$STUB_LOG/ssh-fault" ] && . "$STUB_LOG/ssh-fault"\nunset TMUX TMUX_PANE' % (self.home2, self.sock2))
@@ -1237,6 +1243,14 @@ class Move(MachineHelpers):
         with self.saved('box', cid)[0].open('a') as f: f.write('two\n')          # it went on there
         self.ds('move', 'api', '--to', 'local', '--yes')                          # over the older copy here
         self.assert_moved(cid, 'box', 'local', 'one\ntwo\n')
+
+    def test_first_session_of_a_tmux_server_that_goes_on(self):
+        cid = self.start()                                                        # the server's own command line has its ID
+        self.ds('other', '--terminal', '--detach')
+        pid = self.tmux('display-message', '-p', '#{pid}').stdout.strip()
+        self.assertIn(cid, self.sh('ps', '-ww', '-o', 'args=', '-p', pid))
+        self.ds('move', 'api', '--to', 'box', '--yes'); self.assert_moved(cid, 'local', 'box')
+        self.assertEqual(self.live('local'), {'other'})
 
     def test_between_two_other_machines(self):
         cid = self.start('box')

@@ -100,6 +100,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Its folder is removed only if it is empty and dev-session made it. Your files, worktrees, branches and the agent's own history are kept |
+| `dev-session move NAME --to MACHINE` | Close a Claude session and [continue it on another machine](#move-a-session-to-another-machine), or here with `--to local` |
 | `dev-session machine add` | Find your other machines and pick one to add |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
 | `dev-session machine list` | Registered machines and whether each is reachable |
@@ -190,6 +191,7 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 - **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
+- **`/ds move api --to homeserver`** continues another Claude session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 
@@ -223,6 +225,23 @@ Adding a machine does three things:
 If sessions on a machine belong to another account, add `--run-as USER`. The SSH account then needs passwordless `sudo` for that user. It is usually simpler to connect as that account directly (`root@host`).
 
 Keep every machine current with `dev-session upgrade --machine all`. It pulls this repository, then reinstalls on each machine. Running sessions are left alone.
+
+### Move a session to another machine
+
+```bash
+dev-session move api --to homeserver   # continue it there
+dev-session move api --to local        # bring it back to this machine
+```
+
+This closes the session, copies its Claude conversation and continues it on the other machine. It first shows both folders and asks; `--yes` skips the question.
+
+- **Your code is not copied.** The project must already be on the other machine, so push and pull it yourself. `move` tells you if the two folders are on different commits or have uncommitted changes.
+- **The folder** is the same one inside that machine's project folder. Add `--folder DIR` if it is somewhere else.
+- **Only Claude sessions can be moved,** not Grok or plain terminals.
+- **Run it from another terminal or session,** not from the one you are moving.
+- **Both machines need a version with `move`:** `dev-session upgrade --machine all`.
+
+A running session is found on whichever machine it is on. For one you stopped on another machine, add `--machine M`. If the move fails, the session stays on the machine it was on, and the message says how to continue it. The old folder and the old copy of the conversation are never deleted.
 
 ### Reach your machines from anywhere with Tailscale
 

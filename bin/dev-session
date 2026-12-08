@@ -12,6 +12,9 @@
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
                                    Its folder goes only if it is empty and dev-session made it
+  dev-session move NAME --to M [--folder DIR] [--yes]
+                                   close a Claude session and continue its conversation on machine M
+                                   (or local). Your code is not copied: push and pull it yourself
   dev-session machine add          find your other machines and pick one to add
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
@@ -24,7 +27,7 @@
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, json, os, pathlib, re, select, shlex, shutil, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
+import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -81,7 +84,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -897,6 +900,8 @@ EXAMPLES = {   # option: [(command, note)]
              ('dev-session web-test --wt --folder api', 'new session web-test in a worktree of the api folder')],
     '--machine': [('dev-session api --claude --folder api --machine homeserver', '')],
     '--set-root': [('dev-session --set-root ~/dev', '')],
+    '--to': [('dev-session move api --to homeserver', ''),
+             ('dev-session move api --to local', 'bring it to this machine')],
     '--run-as': [('dev-session machine add homeserver me@homeserver --run-as root', '')],
     '--id': [('dev-session set-id api --id CONVERSATION_ID', '')],
 }
@@ -1180,6 +1185,329 @@ def paste():
         osascript('-e', NOTIFY_SCRIPT, str(e))
         raise SystemExit('dev-session paste: %s' % e) from None                   # iTerm2 shows this above the terminal
 
+# ---------------------------------------------------------------- move (a session to another machine)
+# `move` runs where it is typed. It runs the steps below (dev-session _move STEP) on the machine the
+# session is on and on the one it goes to, over ssh or as a process here. A step reads a line of JSON,
+# and for receive the conversation after it. It answers with a marked line of JSON, because login
+# scripts may print too; after send's line comes the conversation.
+MOVE_MARK = b'dev-session-move:'
+CANCELLED = D / '.move-cancelled'                      # the last move that was given up
+UUID_RE = r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+
+class MoveLost(Exception):
+    """No answer from a machine, so what it did is unknown."""
+
+def digest(f, size=None):
+    """SHA-256 of the next size bytes of f, or of the rest."""
+    h = hashlib.sha256()
+    while size is None or size > 0:
+        b = f.read(1 << 20 if size is None else min(size, 1 << 20))
+        if not b: break
+        h.update(b)
+        if size is not None: size -= len(b)
+    return h.hexdigest()
+
+def claude_files(cid):
+    """Saved copies of the conversation, newest first. A session that moved away and back leaves an older one."""
+    return sorted((H / '.claude/projects').glob('*/' + cid + '.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True)
+
+def claude_project(cwd):
+    """Where Claude keeps the conversations of a folder: its path with everything but letters and digits as '-'."""
+    name = re.sub(r'[^A-Za-z0-9]', lambda m: '--' if ord(m[0]) > 0xffff else '-', os.path.realpath(cwd))
+    if len(name) > 200: raise SystemExit('The path of the folder is too long to move a conversation to: %s' % cwd)
+    return H / '.claude/projects' / name
+
+def older_copy(size, sha, newer):
+    """A saved conversation is the start of the newer one. Claude only adds to the file."""
+    if not newer or newer.stat().st_size < size: return False
+    with newer.open('rb') as f: return digest(f, size) == sha
+
+def saved_copies(cid):
+    out = []
+    for p in claude_files(cid):
+        with p.open('rb') as f: out.append([p.stat().st_size, digest(f)])
+    return out
+
+def git_state(cwd):
+    commit = git('rev-parse', 'HEAD', cwd=cwd)
+    return commit and dict(commit=commit, branch=git('branch', '--show-current', cwd=cwd), dirty=bool(git('status', '--porcelain', cwd=cwd)))
+
+def move_look(q, _):
+    """Source: what is there to move?"""
+    n, v = q['name'], load(q['name'])
+    if not v and exists(n): raise SystemExit('%s was not started by dev-session, so its conversation is not known.' % n)
+    if not v: raise SystemExit(no_session(n, [(k, None) for k in sorted({*local_names(), *records()})]))
+    if v['agent'] == 'shell': raise SystemExit('%s is a plain terminal: it has no conversation to move. Start a new one there instead.' % n)
+    if v['agent'] != 'claude':
+        raise SystemExit('%s runs %s. Only Claude sessions can be moved: %s ties a conversation to the folder it was started in.'
+                         % (n, v['agent'].capitalize(), v['agent'].capitalize()))
+    cid, cwd = v.get('conversation_id') or '', pathlib.Path(v['cwd'])
+    if not re.fullmatch(UUID_RE, cid):
+        raise SystemExit('No conversation ID is recorded for %s; record it with: dev-session set-id %s --id ID' % (n, n))
+    rel = None
+    if (C / 'dev_root').exists() and root_folder().is_dir():
+        for p in (cwd, *cwd.parents):
+            if p.exists() and p.samefile(root_folder()): rel = str(cwd.relative_to(p)); break
+    return dict(cwd=str(cwd), rel=rel, cid=cid, live=exists(n), saved=bool(claude_files(cid)), git=git_state(cwd))
+
+def move_folder(q):
+    folder = pathlib.Path(q['folder']).expanduser()
+    if not folder.is_absolute(): folder = root_folder() / folder
+    if not folder.is_dir():
+        raise SystemExit('Folder not found on %s: %s.%s Get the project there first (git clone, or a worktree), or add --folder DIR.'
+                         % (os.uname().nodename, folder, folder_hint(folder)))
+    return folder
+
+def move_check(q, _):
+    """Target: can it go here? Changes nothing."""
+    n = q['name']
+    if load(n) or exists(n):
+        raise SystemExit('There is already a session named %s on %s%s.' % (n, os.uname().nodename, '' if exists(n) else ' (not running)'))
+    check_executable(['claude'])
+    cwd = move_folder(q); claude_project(cwd)
+    return dict(cwd=str(cwd), copies=saved_copies(q['cid']), git=git_state(cwd))
+
+def move_compare(q, _):
+    """Source: are the copies of the conversation on the target older copies of this one?"""
+    newest = next(iter(claude_files(q['cid'])), None)
+    return dict(older=all(older_copy(size, sha, newest) for size, sha in q['copies']))
+
+def move_send(q, _):
+    """Source: close the session and send its conversation. The record stays, so the session can be continued here."""
+    n, cid = q['name'], q['cid']
+    with Lock():
+        v = load(n)
+        if not v or v.get('conversation_id') != cid: raise SystemExit('%s changed in the meantime.' % n)
+        if exists(n): run('tmux', 'kill-session', '-t', '=' + n, stdout=subprocess.DEVNULL)
+        arrange_tabs()
+    # Claude may still be writing its last lines.
+    deadline = time.monotonic() + 15
+    while re.search(r'--(resume|session-id) ' + cid, subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout):
+        if time.monotonic() > deadline: raise SystemExit('Claude still has the conversation open.')
+        time.sleep(0.1)
+    f = tempfile.TemporaryFile()
+    path = next(iter(claude_files(cid)), None)
+    if path:
+        with tarfile.open(fileobj=f, mode='w:gz') as tar:
+            tar.add(path, cid + '.jsonl')
+            extra = path.with_suffix('')                          # subagents and long tool results, if any
+            if extra.is_dir(): tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
+    size = f.tell(); f.seek(0); sha = digest(f); f.seek(0)
+    return dict(size=size, sha=sha), f
+
+def unpack(f, cid, to):
+    """Unpack a conversation into folder to: only its own files, readable only by this account. Returns their relative paths."""
+    files = []
+    with tarfile.open(fileobj=f, mode='r:gz') as tar:
+        for i in tar:
+            parts = i.name.split('/')
+            if not ((i.name == cid + '.jsonl' and i.isfile()) or (parts[0] == cid and '..' not in parts and (i.isfile() or i.isdir()))):
+                raise SystemExit('Unexpected file in the conversation: %r' % i.name)
+            if i.isdir(): continue
+            p = to / i.name
+            private_folders(p.parent)
+            with os.fdopen(os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out: shutil.copyfileobj(tar.extractfile(i), out)
+            os.utime(p, (i.mtime, i.mtime))
+            files.append(i.name)
+    return files
+
+def private_folders(path):
+    """Make a folder and its parents, for this account only. Returns the ones made, outermost first."""
+    made = [p for p in (path, *path.parents) if not p.exists()][::-1]
+    for p in made: p.mkdir(mode=0o700)
+    return made
+
+def move_receive(q, stdin):
+    """Target: save the conversation and start the session. If anything fails, nothing stays."""
+    n, cid = q['name'], q['cid']
+    f = tempfile.TemporaryFile()
+    shutil.copyfileobj(stdin, f)                                  # before the lock: the connection can be slow
+    size = f.tell(); f.seek(0)
+    if (size, digest(f)) != (q['size'], q['sha']): raise SystemExit('The conversation did not arrive complete.')
+    f.seek(0)
+    with Lock():
+        if CANCELLED.exists() and CANCELLED.read_text() == q['token']: raise SystemExit('The move was given up.')
+        move_check(q, None)                                       # it may have changed while asking
+        cwd = move_folder(q); project = claude_project(cwd)
+        made, put, old, ok = private_folders(project), [], None, False
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='.dev-session-', dir=str(project)))
+        try:
+            if size:
+                files = unpack(f, cid, tmp)
+                if not all(older_copy(s, sha, tmp / (cid + '.jsonl')) for s, sha in saved_copies(cid)):
+                    raise SystemExit('A different copy of this conversation is already on %s.' % os.uname().nodename)
+                for name in sorted(files, key=lambda x: x == cid + '.jsonl'):       # the conversation itself last
+                    to = project / name
+                    made += private_folders(to.parent)
+                    if to.exists():
+                        if name == cid + '.jsonl': old = tmp / 'old'; os.link(str(to), str(old))
+                    else: put.append(to)
+                    (tmp / name).replace(to)
+            v = dict(fresh_record('claude', cwd), conversation_id=cid, move=q['token'])
+            open_session(n, argparse.Namespace(claude=False, grok=False, terminal=False), v)
+            # Claude exits soon if it can't continue the conversation, and its tab goes with it.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if not exists(n): raise SystemExit('Claude stopped right after it was started on %s.' % os.uname().nodename)
+                time.sleep(0.1)
+            ok = True
+        finally:
+            if not ok:
+                if (load(n) or {}).get('move') == q['token']:
+                    record(n).unlink()
+                    if exists(n): tmux_ok('kill-session', '-t', '=' + n)
+                    arrange_tabs()
+                for p in put: p.unlink(missing_ok=True)
+                if old and old.exists(): old.replace(project / (cid + '.jsonl'))
+            shutil.rmtree(str(tmp), ignore_errors=True)
+            if not ok:
+                for p in reversed(made):
+                    try: p.rmdir()
+                    except OSError: pass
+    return {}
+
+def move_arrived(q, _):
+    """Target: did receive succeed? Waits for it if it is busy. If not, it must not start the session any more."""
+    with Lock():
+        arrived = (load(q['name']) or {}).get('move') == q['token'] and exists(q['name'])
+        if not arrived: CANCELLED.write_text(q['token'])
+    return dict(arrived=arrived)
+
+def move_forget(q, _):
+    """Source: the session is running on the target now. Its folder and conversation stay."""
+    with Lock():
+        v = load(q['name'])
+        if v and v.get('conversation_id') == q['cid'] and not exists(q['name']): record(q['name']).unlink()
+        arrange_tabs()
+    return {}
+
+MOVE_STEPS = dict(look=move_look, check=move_check, compare=move_compare, send=move_send, receive=move_receive,
+                  arrived=move_arrived, forget=move_forget)
+
+def move_step(step):
+    out, body = sys.stdout.buffer, None
+    try:
+        reply = MOVE_STEPS[step](json.loads(sys.stdin.buffer.readline()), sys.stdin.buffer)
+        if isinstance(reply, tuple): reply, body = reply
+    except SystemExit as e: reply = dict(error=str(e))
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as e: reply = dict(error='%s: %s' % (os.uname().nodename, e))
+    out.write(b'\n' + MOVE_MARK + json.dumps(reply).encode() + b'\n')
+    if body: shutil.copyfileobj(body, out)
+    out.flush()
+
+def move_call(where, m, step, q, body=None, timeout=None):
+    """Run a step on machine m (None: here). Returns its answer and the file with what follows it."""
+    argv = [sys.executable, os.path.abspath(__file__), '_move', step]
+    if m:
+        argv = ['ssh', *SSH_OPTS, '-T', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+                m['host'], remote_command(m, ['_move', step])]
+    out = tempfile.TemporaryFile()
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        try:
+            p.stdin.write(json.dumps(q).encode() + b'\n')
+            if body: shutil.copyfileobj(body, p.stdin)
+            p.stdin.close()
+        except BrokenPipeError:                                   # it ended early; its answer says why
+            try: p.stdin.close()
+            except BrokenPipeError: pass
+        try: code = p.wait(timeout)
+        except subprocess.TimeoutExpired: p.kill(); p.wait(); raise MoveLost('%s did not answer.' % where) from None
+        out.seek(0); err.seek(0)
+        for line in iter(out.readline, b''):
+            if line.startswith(MOVE_MARK) and line.endswith(b'\n'):
+                reply = json.loads(line[len(MOVE_MARK):])
+                if 'error' in reply: raise SystemExit(reply['error'])
+                return reply, out
+        why = err.read().decode('utf-8', 'replace').strip().splitlines()
+    if code == 2: raise MoveLost('dev-session on %s is too old to move sessions. Run: dev-session upgrade --machine %s' % (where, where if m else 'local'))
+    raise MoveLost('Could not reach %s%s' % (where, ': ' + why[-1] if why else '.') if m else 'dev-session failed here%s' % (': ' + why[-1] if why else '.'))
+
+def git_notes(src, a, dst, b):
+    """What the user should know about the code, which is not moved."""
+    if not a and not b: return []
+    if not a or not b: return ['The folder on %s is not a Git project with commits; the one on %s is.' % ((src, dst) if b else (dst, src))]
+    notes = []
+    if a['commit'] != b['commit']:
+        x, y = ('%s%s' % (g['commit'][:9], ' (%s)' % g['branch'] if g['branch'] else '') for g in (a, b))
+        notes.append('Different code: %s has commit %s, %s has %s. Push and pull to make them the same.' % (src, x, dst, y))
+    if a['dirty']: notes.append('Uncommitted changes on %s are not moved.' % src)
+    if b['dirty']: notes.append('There are uncommitted changes on %s.' % dst)
+    return notes
+
+def move(n, a):
+    ms = machines()
+    def machine(k): return None if k == 'local' else machine_named(k, ms)
+    target, src = machine(a.to), a.machine
+    if src is None:
+        if load(n) or exists(n): src = 'local'
+        else:
+            found = remote_sessions(ms)
+            at = [k for k, rows in found.items() if any(r['name'] == n for r in rows or [])]
+            if len(at) > 1: raise SystemExit('%s runs on %s; add --machine M for the one to move.' % (n, ', '.join(at)))
+            if not at:
+                lost = [k for k in found if found[k] is None]
+                raise SystemExit(no_session(n, [(k, None) for k in local_names()] + [(r['name'], k) for k, rows in found.items() for r in rows or []])
+                                 + (' Could not reach %s.' % ', '.join(lost) if lost else '') + ' For a stopped session, add --machine M.')
+            src = at[0]
+    source = machine(src)
+    if src == a.to: raise SystemExit('%s is already on %s.' % (n, 'this machine' if src == 'local' else src))
+    if src == 'local':
+        pane = os.getenv('TMUX_PANE')
+        if n == (tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip() if pane else os.getenv('DEV_SESSION_TAB')):
+            raise SystemExit('You are in %s, and moving it closes it. Run this in another terminal or session:\n  dev-session move %s --to %s' % (n, n, a.to))
+    here, there = ('this machine' if k == 'local' else k for k in (src, a.to))
+
+    # Everything that can be checked is checked before the session is closed.
+    q = dict(name=n, token=uuid.uuid4().hex)
+    try:
+        look, _ = move_call(here, source, 'look', q, timeout=60)
+        q['cid'], q['folder'] = look['cid'], a.folder or look['rel']
+        if q['folder'] is None:
+            raise SystemExit("%s is in %s, outside the project folder. Say where it goes on %s with --folder DIR." % (n, look['cwd'], there))
+        check, _ = move_call(there, target, 'check', q, timeout=60)
+        if check['copies'] and not move_call(here, source, 'compare', dict(q, copies=check['copies']), timeout=60)[0]['older']:
+            raise SystemExit('%s already has a different copy of this conversation, so it was not moved.' % there)
+    except MoveLost as e: raise SystemExit('%s\nNothing was moved.' % e) from None
+    print('Move %s\n  from %s: %s\n  to   %s: %s' % (n, here, look['cwd'], there, check['cwd']))
+    for x in git_notes(here, look['git'], there, check['git']): print('Note: ' + x)
+    if not look['saved']: print('Note: no saved conversation was found, so Claude starts a new one there.')
+    sys.stdout.flush()
+    if not a.yes:
+        try: answer = input('Move it? %s[y/N] ' % ('It is open and will be closed. ' if look['live'] else ''))
+        except EOFError: raise SystemExit('\nNot moved. To move it without being asked, add --yes.') from None
+        if answer.lower() != 'y': return
+
+    # From here on, finish or go back, also if the terminal is closed.
+    before = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGHUP)}
+    again = 'dev-session %s%s' % (n, '' if src == 'local' else ' --machine ' + src)
+    body = None
+    try:
+        sent, body = move_call(here, source, 'send', q)
+        start = body.tell()
+        if digest(body) != sent['sha']: raise MoveLost('The conversation did not arrive complete from %s.' % here)
+        body.seek(start)
+        move_call(there, target, 'receive', dict(q, **sent), body)
+    except (MoveLost, SystemExit) as e:
+        arrived = False
+        if isinstance(e, MoveLost) and body:                      # the connection was lost, maybe after it had started
+            try: arrived = move_call(there, target, 'arrived', q, timeout=60)[0]['arrived']
+            except (MoveLost, SystemExit):
+                raise SystemExit('%s\nIt is not known whether %s was started on %s. Check with dev-session list when you can reach it.\n'
+                                 'If it was not, continue it on %s: %s' % (e, n, there, here, again)) from None
+        if not arrived:
+            raise SystemExit('%s\n%s was not moved. Nothing of it is left on %s. Continue it on %s: %s' % (e, n, there, here, again)) from None
+    try: move_call(here, source, 'forget', q, timeout=60)
+    except (MoveLost, SystemExit) as e:
+        print('%s\n%s still lists %s too. Remove it there: dev-session rm %s --machine %s' % (e, here, n, n, src), file=sys.stderr)
+    for s, h in before.items(): signal.signal(s, h)
+    print('Moved %s to %s. Its old folder and conversation on %s are untouched.' % (n, there, here), flush=True)
+    if a.detach or not interactive():
+        print('Open it with: dev-session %s' % n); return
+    if not target: attach(n)
+    os.execvp('ssh', ['ssh', *SSH_OPTS, '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-t', target['host'],
+                      remote_command(target, [n, '--machine', 'local'])])
+
 # ---------------------------------------------------------------- popup (Ctrl+B j and n)
 # A session on another machine replaces this terminal's tmux client, so one tmux never
 # runs inside another. Detaching there (or giving up on a lost connection) comes back here.
@@ -1324,8 +1652,13 @@ class Popup:
         """Any other command: run it here, with its questions and output on screen."""
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.cooked)
         sys.stdout.write('\x1b[H\x1b[2J'); sys.stdout.flush()
+        # Not opened in the popup. And it has no pane, so tell move which session it is on.
+        env = dict(os.environ)
+        if argv[0] == 'move':
+            argv = [*argv, '--detach']
+            env['DEV_SESSION_TAB'] = tmux_out('display-message', '-p', *(['-c', self.client] if self.client else []), '#{client_session}').strip()
         try:
-            subprocess.run([sys.executable, os.path.abspath(__file__), *argv])
+            subprocess.run([sys.executable, os.path.abspath(__file__), *argv], env=env)
             input('\nPress Enter to go back. ')
         except (EOFError, KeyboardInterrupt): pass
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.raw)
@@ -1384,6 +1717,7 @@ def main():
     p.add_argument('--machine', metavar='M', help='run on a registered machine (default: where NAME already '
                    'runs; a new session asks)')
     p.add_argument('--yes', action='store_true', help='do not ask for confirmation')
+    p.add_argument('--to', metavar='M', help='move: the machine to continue the session on (local is this one)')
     p.add_argument('--run-as', metavar='USER', help='machine add: account that owns the sessions')
     p.add_argument('--set-root', metavar='DIR', help="set the machine's project folder (this one, or --machine M)")
     # Hidden: plumbing and rare cases.
@@ -1410,6 +1744,13 @@ def main():
     if cmd == 'paste':
         if args: p.error('paste takes nothing after it: dev-session paste')
         paste(); return
+    if cmd == '_move' and len(args) == 1 and args[0] in MOVE_STEPS:
+        move_step(args[0]); return
+    if cmd == 'move':
+        if len(args) != 1 or not a.to: p.error('move needs a session name and --to: dev-session move NAME --to MACHINE')
+        if wanted_agent(a) or a.wt is not None: p.error('move keeps the agent and makes no worktree; use it with --to, --folder, --machine and --yes only')
+        valid(args[0]); move(args[0], a); return
+    if a.to: p.error('--to is only for move: dev-session move NAME --to MACHINE')
     if cmd == 'machine':
         what = args[0] if args else ''
         if args == ['list']:

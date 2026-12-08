@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | move NAME --to MACHINE | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 The user typed `/dev-session` (or `/ds`) with these arguments: `$ARGUMENTS`
 
-Sessions always run on **this** machine, the one you are running on. Never add `--machine` with another machine's name.
+Sessions always run on **this** machine, the one you are running on. Never add `--machine` with another machine's name. The only exception is `move`.
 
 ## 1. Decide what to do
 
@@ -18,6 +18,9 @@ Sessions always run on **this** machine, the one you are running on. Never add `
 - **`stop NAME` or `rm NAME`:** `stop` closes a session, and its name continues it later. `rm` also forgets it, so its name starts fresh; its files are kept, and its folder is removed only if it is empty and dev-session made it.
   1. Run `dev-session list --json` and find NAME. If its `state` is `running` or `waiting`, ask the user to confirm, because whatever runs in it is closed. If NAME is the session you are running in, say that this ends your conversation too. If it isn't running or isn't listed, don't ask.
   2. Run `dev-session stop NAME --machine local --yes` or `dev-session rm NAME --machine local --yes` and show the user the result. Stop there; don't switch sessions.
+- **`move NAME --to MACHINE`:** closes a Claude session and continues it on another machine (`local` is this one), with its Git branch and uncommitted changes but not ignored files such as `.env`.
+  1. Run `dev-session` with the arguments as typed, without `--yes`, and with `</dev/null` at the end. It shows what would be moved and stops with "Not moved". Show the user the folders and every note, and ask them to confirm. On any other error, show it and stop.
+  2. Run the same command with `--yes --detach` and show the user the result. Stop there; don't switch sessions.
 - **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
 - **No arguments:** go to step 2.
 

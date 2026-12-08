@@ -13,8 +13,8 @@
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
                                    Its folder goes only if it is empty and dev-session made it
   dev-session move NAME --to M [--folder DIR] [--yes]
-                                   close a Claude session and continue its conversation on machine M
-                                   (or local). Your code is not copied: push and pull it yourself
+                                   close a Claude session and continue it on machine M (or local),
+                                   with its Git branch and uncommitted changes, but not ignored files
   dev-session machine add          find your other machines and pick one to add
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
@@ -1190,8 +1190,12 @@ def paste():
 # session is on and on the one it goes to, over ssh or as a process here. A step reads a line of JSON,
 # and for receive the conversation after it. It answers with a marked line of JSON, because login
 # scripts may print too; after send's line comes the conversation.
+# The session's files and Git repository are only read on the machine it leaves. Its record goes last,
+# when it runs on the other machine, so until then it can always be continued where it was.
 MOVE_MARK = b'dev-session-move:'
 CANCELLED = D / '.move-cancelled'                      # the last move that was given up
+MOVED = D / '.moved'                                   # per folder a session moved away from: the code it was left with
+PACK = 'code.pack'                                     # the Git objects, sent with the conversation
 UUID_RE = r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 
 class MoveLost(Exception):
@@ -1228,9 +1232,72 @@ def saved_copies(cid):
         with p.open('rb') as f: out.append([p.stat().st_size, digest(f)])
     return out
 
-def git_state(cwd):
-    commit = git('rev-parse', 'HEAD', cwd=cwd)
-    return commit and dict(commit=commit, branch=git('branch', '--show-current', cwd=cwd), dirty=bool(git('status', '--porcelain', cwd=cwd)))
+def git_do(top, *args, env=None, **kw):
+    """git for a move: no hooks, and an error ends the step."""
+    r = subprocess.run(['git', '-C', str(top), '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.safecrlf=false',
+                        '-c', 'advice.addEmbeddedRepo=false', *args], env=env, stderr=subprocess.PIPE, **{'stdout': subprocess.PIPE, **kw})
+    if r.returncode:
+        raise SystemExit('Git failed in %s on %s (%s): %s' % (top, os.uname().nodename, args[0], r.stderr.decode('utf-8', 'replace').strip()))
+    return os.fsdecode(r.stdout or b'').rstrip('\n')
+
+def git_path(top, name):
+    return pathlib.Path(git_do(top, 'rev-parse', '--path-format=absolute', '--git-path', name))
+
+def objects_env(top, objs):
+    """Environment for git to put new objects in folder objs instead of the repository."""
+    return dict(os.environ, GIT_OBJECT_DIRECTORY=str(objs), GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(str(git_path(top, 'objects')), ensure_ascii=False))
+
+def snapshot(top, objs=None):
+    """The code in a worktree: its commit, and trees of what is staged and of all files Git doesn't ignore.
+    snap is a commit of it all, made like a stash. Changes nothing: new objects go to folder objs, or nowhere."""
+    with tempfile.TemporaryDirectory() as t:
+        index, real = pathlib.Path(t, 'index'), git_path(top, 'index')
+        if objs is None: objs = pathlib.Path(t, 'objects'); objs.mkdir()
+        env = dict(objects_env(top, objs), GIT_INDEX_FILE=str(index))
+        for k in ('AUTHOR', 'COMMITTER'): env.update({'GIT_%s_NAME' % k: 'dev-session', 'GIT_%s_EMAIL' % k: 'dev-session@localhost'})
+        if real.exists(): shutil.copy2(str(real), str(index))      # with its time: git compares files with it
+        def links(): return {x.split('\t', 1)[1] for x in git_do(top, 'ls-files', '-sz', env=env).split('\0') if x.startswith('160000 ')}
+        commit, staged, before = git_do(top, 'rev-parse', 'HEAD'), git_do(top, 'write-tree', env=env), links()
+        git_do(top, 'add', '-A', env=env)
+        for x in links() - before: git_do(top, 'update-index', '--force-remove', '--', x, env=env)     # other repositories and worktrees inside it
+        work = git_do(top, 'write-tree', env=env)
+        i = git_do(top, 'commit-tree', staged, '-p', commit, '-m', 'dev-session move: staged', env=env)
+        snap = git_do(top, 'commit-tree', work, '-p', commit, '-p', i, '-m', 'dev-session move: all files', env=env)
+        return dict(commit=commit, staged=staged, work=work, snap=snap, links=bool(before))
+
+def below_root(path):
+    """path relative to the project folder, or None if it isn't in there."""
+    if (C / 'dev_root').exists() and root_folder().is_dir():
+        for p in (path, *path.parents):
+            if p.exists() and p.samefile(root_folder()): return str(path.relative_to(p))
+    return None
+
+def code_state(top):
+    """Branch and code of a worktree that can be moved."""
+    where = '%s on %s' % (top, os.uname().nodename)
+    for f in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'BISECT_LOG'):
+        if git_path(top, f).exists(): raise SystemExit('A merge, rebase or bisect is not finished in %s. Finish or abort it first.' % where)
+    return dict(snapshot(top), branch=git('symbolic-ref', '-q', 'HEAD', cwd=top) or '')
+
+def session_code(cwd):
+    """The Git worktree a session is in, or None."""
+    top = git('rev-parse', '--show-toplevel', cwd=cwd)
+    if not top: return None
+    if not git('rev-parse', '-q', '--verify', 'HEAD', cwd=top): raise SystemExit('The Git project %s has no commits yet. Make one first.' % top)
+    if git('rev-parse', '--is-shallow-repository', cwd=top) == 'true':
+        raise SystemExit('%s is a shallow clone, without its full history. Run git fetch --unshallow in it first.' % top)
+    common = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=top))
+    return dict(code_state(top), top=top, main=below_root(common.parent) if common.name == '.git' else None,
+                roots=git_do(top, 'rev-list', '--max-parents=0', 'HEAD').split())
+
+def has_changes(top, s):
+    return not s['staged'] == s['work'] == git_do(top, 'rev-parse', s['commit'] + '^{tree}')
+
+def moved_file(top):
+    return MOVED / hashlib.sha256(os.fsencode(os.path.realpath(top))).hexdigest()[:32]
+
+def left_code(s, cid):
+    return {'cid': cid, **{k: s[k] for k in ('branch', 'commit', 'staged', 'work')}}
 
 def move_look(q, _):
     """Source: what is there to move?"""
@@ -1244,17 +1311,51 @@ def move_look(q, _):
     cid, cwd = v.get('conversation_id') or '', pathlib.Path(v['cwd'])
     if not re.fullmatch(UUID_RE, cid):
         raise SystemExit('No conversation ID is recorded for %s; record it with: dev-session set-id %s --id ID' % (n, n))
-    rel = None
-    if (C / 'dev_root').exists() and root_folder().is_dir():
-        for p in (cwd, *cwd.parents):
-            if p.exists() and p.samefile(root_folder()): rel = str(cwd.relative_to(p)); break
-    return dict(cwd=str(cwd), rel=rel, cid=cid, live=exists(n), saved=bool(claude_files(cid)), git=git_state(cwd))
+    if not cwd.is_dir(): raise SystemExit('The folder of %s is gone: %s' % (n, cwd))
+    code = session_code(cwd)
+    top = pathlib.Path(code['top']) if code else cwd
+    return dict(cwd=str(cwd), rel=below_root(top), sub=os.path.relpath(os.path.realpath(cwd), os.path.realpath(top)), cid=cid,
+                live=exists(n), saved=bool(claude_files(cid)), code=code, changes=bool(code and has_changes(top, code)))
+
+def same_project(top, code):
+    return any(git('cat-file', '-e', r + '^{commit}', cwd=top) is not None for r in code['roots'])
+
+def code_target(q, folder):
+    """Target: where the code goes, and what is there now. Refuses if anything there could be lost."""
+    c, host = q['code'], os.uname().nodename
+    branch = c['branch'].replace('refs/heads/', '', 1) or 'no branch'
+    if folder.is_dir() and any(folder.iterdir()):
+        top = git('rev-parse', '--show-toplevel', cwd=folder)
+        if not top or not folder.samefile(top) or not same_project(folder, c):
+            raise SystemExit('%s on %s is something else, not the same Git project. Add --folder DIR to use another folder.' % (folder, host))
+        for k, v in records().items():
+            if exists(k) and os.path.isdir(v['cwd']) and within(pathlib.Path(v['cwd']), folder):
+                raise SystemExit('Session %s is open in %s on %s. Close it first.' % (k, folder, host))
+        s = code_state(folder)
+        if s['branch'] != c['branch']:
+            raise SystemExit('%s on %s is on %s, and this session on %s. Switch it first, or add --folder DIR.'
+                             % (folder, host, s['branch'].replace('refs/heads/', '', 1) or 'no branch', branch))
+        f = moved_file(folder)
+        ours = f.exists() and json.loads(f.read_text()) == left_code(s, q['cid'])          # as this session left it
+        if not ours and has_changes(folder, s): raise SystemExit('There are uncommitted changes in %s on %s. Commit or remove them first.' % (folder, host))
+        return dict(new=False, repo=str(folder), head=s['commit'], ours=ours)
+    if os.path.lexists(str(folder)) and not folder.is_dir(): raise SystemExit('%s on %s is not a folder.' % (folder, host))
+    main = root_folder() / c['main'] if c['main'] else None
+    if not main or not main.is_dir() or not git('rev-parse', '--show-toplevel', cwd=main) or not same_project(main, c):
+        raise SystemExit('The project is not on %s%s. Clone it there once; after that its worktrees are made for you.' % (host, ' (%s)' % main if main else ''))
+    if c['branch']:
+        path = None
+        for x in git_do(main, 'worktree', 'list', '--porcelain').splitlines():
+            if x.startswith('worktree '): path = x[9:]
+            elif x == 'branch ' + c['branch'] and os.path.realpath(path) != os.path.realpath(folder):
+                raise SystemExit('Branch %s is already checked out on %s, in %s. Add --folder %s to use that.' % (branch, host, path, path))
+    return dict(new=True, repo=str(main), head=(c['branch'] and git('rev-parse', '-q', '--verify', c['branch'], cwd=main)) or None, ours=False)
 
 def move_folder(q):
     folder = pathlib.Path(q['folder']).expanduser()
     if not folder.is_absolute(): folder = root_folder() / folder
-    if not folder.is_dir():
-        raise SystemExit('Folder not found on %s: %s.%s Get the project there first (git clone, or a worktree), or add --folder DIR.'
+    if not q['code'] and not folder.is_dir():
+        raise SystemExit('Folder not found on %s: %s.%s It is not a Git project, so only the conversation is moved. Make the folder first, or add --folder DIR.'
                          % (os.uname().nodename, folder, folder_hint(folder)))
     return folder
 
@@ -1264,12 +1365,20 @@ def move_check(q, _):
     if load(n) or exists(n):
         raise SystemExit('There is already a session named %s on %s%s.' % (n, os.uname().nodename, '' if exists(n) else ' (not running)'))
     check_executable(['claude'])
-    cwd = move_folder(q); claude_project(cwd)
-    return dict(cwd=str(cwd), copies=saved_copies(q['cid']), git=git_state(cwd))
+    folder = move_folder(q); claude_project(folder / q['sub'])
+    old = code_target(q, folder) if q['code'] else None
+    have = git_do(old['repo'], 'for-each-ref', '--sort=-committerdate', '--count=300', '--format=%(objectname)', 'refs/heads', 'refs/remotes').split() if old else []
+    return dict(cwd=str(folder / q['sub'] if q['sub'] != '.' else folder), copies=saved_copies(q['cid']), old=old, have=have)
+
+def check_newer(top, commit, old):
+    """Source: the commits on the target are all in the session's branch, or are what it left there itself."""
+    if old['head'] and not old['ours'] and git('merge-base', '--is-ancestor', old['head'], commit, cwd=top) is None:
+        raise SystemExit('The branch on the other machine has commits that this one does not (%s). Bring them together first.' % old['head'][:9])
 
 def move_compare(q, _):
-    """Source: are the copies of the conversation on the target older copies of this one?"""
+    """Source: are the code and the copies of the conversation on the target older than these?"""
     newest = next(iter(claude_files(q['cid'])), None)
+    if q['code']: check_newer(q['code']['top'], q['code']['commit'], q['old'])
     return dict(older=all(older_copy(size, sha, newest) for size, sha in q['copies']))
 
 def conversation_open(cid):
@@ -1278,8 +1387,22 @@ def conversation_open(cid):
     out = subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout
     return any(re.search(r'--(resume|session-id) ' + cid, x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
 
+def pack_code(q, to):
+    """Write the Git objects the target doesn't have to file to. Returns the code they are for."""
+    c = q['code']; top = c['top']
+    with tempfile.TemporaryDirectory() as objs:
+        now = dict(c, **code_state(top)); now.update(snapshot(top, objs))
+        if now['branch'] != c['branch']: raise SystemExit('The branch in %s changed in the meantime.' % top)
+        check_newer(top, now['commit'], q['old'])
+        have = git_do(top, 'cat-file', '--batch-check=%(objectname) %(objecttype)', input='\n'.join(q['have']).encode() + b'\n').splitlines() if q['have'] else []
+        revs = [now['snap'], *('^' + x.split()[0] for x in have if x.endswith(' commit'))]
+        with open(to, 'wb') as f:
+            git_do(top, 'pack-objects', '-q', '--revs', '--thin', '--delta-base-offset', '--stdout', env=objects_env(top, objs),
+                   input='\n'.join(revs).encode() + b'\n', stdout=f)
+    return now
+
 def move_send(q, _):
-    """Source: close the session and send its conversation. The record stays, so the session can be continued here."""
+    """Source: close the session and send its code and conversation. The record stays, so the session can be continued here."""
     n, cid = q['name'], q['cid']
     with Lock():
         v = load(n)
@@ -1291,15 +1414,28 @@ def move_send(q, _):
     while conversation_open(cid):
         if time.monotonic() > deadline: raise SystemExit('Claude still has the conversation open.')
         time.sleep(0.1)
-    f = tempfile.TemporaryFile()
+    f, code = tempfile.TemporaryFile(), None
     path = next(iter(claude_files(cid)), None)
-    if path:
-        with tarfile.open(fileobj=f, mode='w:gz') as tar:
+    with tempfile.TemporaryDirectory() as t, tarfile.open(fileobj=f, mode='w:gz', compresslevel=1) as tar:
+        if q['code']:
+            code = pack_code(q, os.path.join(t, PACK))
+            tar.add(os.path.join(t, PACK), PACK)
+        if path:
             tar.add(path, cid + '.jsonl')
             extra = path.with_suffix('')                          # subagents and long tool results, if any
             if extra.is_dir(): tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
     size = f.tell(); f.seek(0); sha = digest(f); f.seek(0)
-    return dict(size=size, sha=sha), f
+    return dict(size=size, sha=sha, code=code), f
+
+def move_resume(q, _):
+    """Source: the move failed, so start the session again."""
+    with Lock():
+        v = load(q['name'])
+        if not v or v.get('conversation_id') != q['cid']: raise SystemExit('%s changed in the meantime.' % q['name'])
+        if not exists(q['name']):
+            if conversation_open(q['cid']): raise SystemExit('Claude still has the conversation open.')
+            open_session(q['name'], argparse.Namespace(claude=False, grok=False, terminal=False))
+    return {}
 
 def unpack(f, cid, to):
     """Unpack a conversation into folder to: only its own files, readable only by this account. Returns their relative paths."""
@@ -1307,7 +1443,7 @@ def unpack(f, cid, to):
     with tarfile.open(fileobj=f, mode='r:gz') as tar:
         for i in tar:
             parts = i.name.split('/')
-            if not ((i.name == cid + '.jsonl' and i.isfile()) or (parts[0] == cid and '..' not in parts and (i.isfile() or i.isdir()))):
+            if not ((i.name in (cid + '.jsonl', PACK) and i.isfile()) or (parts[0] == cid and '..' not in parts and (i.isfile() or i.isdir()))):
                 raise SystemExit('Unexpected file in the conversation: %r' % i.name)
             if i.isdir(): continue
             p = to / i.name
@@ -1317,60 +1453,128 @@ def unpack(f, cid, to):
             files.append(i.name)
     return files
 
-def private_folders(path):
-    """Make a folder and its parents, for this account only. Returns the ones made, outermost first."""
+def private_folders(path, mode=0o700):
+    """Make a folder and its parents, by default for this account only. Returns the ones made, outermost first."""
     made = [p for p in (path, *path.parents) if not p.exists()][::-1]
-    for p in made: p.mkdir(mode=0o700)
+    for p in made: p.mkdir(mode=mode)
     return made
 
+def put_code(q, folder, pack, undo):
+    """Target: bring the session's code into folder. undo gets what takes each change back."""
+    c, old = q['code'], code_target(q, folder)
+    if old != q['old']: raise SystemExit('The code on %s changed in the meantime.' % os.uname().nodename)
+    repo, head, branch = old['repo'], old['head'], c['branch']
+    packs = git_path(repo, 'objects') / 'pack'
+    before = set(packs.glob('pack-*')) if packs.is_dir() else set()
+    def drop_pack(name):
+        for x in packs.glob('pack-%s.*' % name):
+            if x not in before: x.unlink()
+    with open(str(pack), 'rb') as f: name = git_do(repo, 'index-pack', '--stdin', '--fix-thin', stdin=f).split()[-1]
+    undo.append(lambda: drop_pack(name))
+    git_do(repo, 'rev-list', '--objects', '--quiet', c['snap'], '--not', '--all')           # nothing is missing
+    def ref(where, name, new, was):
+        """Set a ref that is now was (None: not there)."""
+        deref = [] if name != 'HEAD' else ['--no-deref']
+        def back():                                               # git can fail after it set the ref, so look
+            if was != new and git('rev-parse', '-q', '--verify', name, cwd=where) == new:
+                git_do(where, 'update-ref', *deref, *([name, was, new] if was else ['-d', name, new]))
+        undo.append(back)
+        git_do(where, 'update-ref', *deref, '-m', 'dev-session move', name, new, was or '0' * len(new))
+    if old['new']:
+        if branch: ref(repo, branch, c['commit'], head)
+        made, empty = private_folders(folder.parent, 0o777), folder.is_dir()
+        def drop_worktree():
+            subprocess.run(['git', '-C', repo, 'worktree', 'remove', '--force', str(folder)], capture_output=True)
+            if folder.is_dir(): shutil.rmtree(str(folder))
+            if empty: folder.mkdir()
+            for p in reversed(made): p.rmdir()
+        undo.append(drop_worktree)
+        # -f: a worktree that was here and was deleted by hand may still be registered.
+        git_do(repo, 'worktree', 'add', '-q', '-f', '--no-checkout', *([] if branch else ['--detach']), str(folder), branch.replace('refs/heads/', '', 1) or c['commit'])
+        git_do(folder, 'read-tree', '--reset', '-u', c['work'])
+    else:
+        # What is here now, as objects: to go back to, and to keep if it is more than old commits.
+        was, index = snapshot(folder, git_path(folder, 'objects')), git_path(folder, 'index')
+        if old['ours']:
+            keep = 'refs/dev-session/before-move/' + q['name']
+            ref(folder, keep, was['snap'], git('rev-parse', '-q', '--verify', keep, cwd=folder))
+        saved = index.read_bytes()
+        undo.append(lambda: index.write_bytes(saved))
+        added = git_do(folder, 'diff-tree', '-r', '-z', '--name-only', '--no-renames', '--diff-filter=A', was['work'], c['work']).split('\0')
+        for x in filter(None, added):
+            if os.path.lexists(str(folder / x)): raise SystemExit('%s on %s is ignored by Git there and would be overwritten. Move it away first.' % (folder / x, os.uname().nodename))
+        git_do(folder, 'read-tree', was['work'])
+        subprocess.run(['git', '-C', str(folder), 'update-index', '-q', '--refresh'], capture_output=True)
+        def back():
+            git_do(folder, 'read-tree', c['work']); git_do(folder, 'read-tree', '--reset', '-u', was['work'])
+        undo.append(back)
+        git_do(folder, 'read-tree', '-m', '-u', was['work'], c['work'])
+        ref(folder, branch or 'HEAD', c['commit'], head)
+    git_do(folder, 'update-index', '--refresh')                   # fails if a file is not as it was sent
+    git_do(folder, 'read-tree', c['staged'])
+    subprocess.run(['git', '-C', str(folder), 'update-index', '-q', '--refresh'], capture_output=True)
+    return old
+
 def move_receive(q, stdin):
-    """Target: save the conversation and start the session. If anything fails, nothing stays."""
+    """Target: save the code and the conversation and start the session. If anything fails, all of it is taken back."""
     n, cid = q['name'], q['cid']
     f = tempfile.TemporaryFile()
     shutil.copyfileobj(stdin, f)                                  # before the lock: the connection can be slow
     size = f.tell(); f.seek(0)
-    if (size, digest(f)) != (q['size'], q['sha']): raise SystemExit('The conversation did not arrive complete.')
+    if (size, digest(f)) != (q['size'], q['sha']): raise SystemExit('The code and conversation did not arrive complete.')
     f.seek(0)
     with Lock():
         if CANCELLED.exists() and CANCELLED.read_text() == q['token']: raise SystemExit('The move was given up.')
         move_check(q, None)                                       # it may have changed while asking
-        cwd = move_folder(q); project = claude_project(cwd)
-        made, put, old, ok = private_folders(project), [], None, False
+        folder = move_folder(q); cwd = folder / q['sub'] if q['sub'] != '.' else folder
+        project, undo, failed = claude_project(cwd), [], []
+        made = private_folders(project)
+        def drop_folders(paths):
+            for p in reversed(paths):
+                try: p.rmdir()
+                except OSError: pass
+        undo.append(lambda: drop_folders(made))
         tmp = pathlib.Path(tempfile.mkdtemp(prefix='.dev-session-', dir=str(project)))
+        undo.append(lambda: shutil.rmtree(str(tmp), ignore_errors=True))
         try:
-            if size:
-                files = unpack(f, cid, tmp)
-                if not all(older_copy(s, sha, tmp / (cid + '.jsonl')) for s, sha in saved_copies(cid)):
-                    raise SystemExit('A different copy of this conversation is already on %s.' % os.uname().nodename)
-                for name in sorted(files, key=lambda x: x == cid + '.jsonl'):       # the conversation itself last
-                    to = project / name
-                    made += private_folders(to.parent)
-                    if to.exists():
-                        if name == cid + '.jsonl': old = tmp / 'old'; os.link(str(to), str(old))
-                    else: put.append(to)
-                    (tmp / name).replace(to)
+            files = [x for x in unpack(f, cid, tmp) if x != PACK]
+            main = cid + '.jsonl'
+            if files and not all(older_copy(s, sha, tmp / main) for s, sha in saved_copies(cid)):
+                raise SystemExit('A different copy of this conversation is already on %s.' % os.uname().nodename)
+            old = put_code(q, folder, tmp / PACK, undo) if q['code'] else None
+            below = private_folders(cwd, 0o777)                   # a subfolder with only ignored files did not come along
+            undo.append(lambda: drop_folders(below))
+            for name in sorted(files, key=lambda x: x == main):                      # the conversation itself last
+                to = project / name
+                made += private_folders(to.parent)
+                if to.exists():
+                    if name == main:
+                        os.link(str(to), str(tmp / 'old')); undo.append(lambda to=to: (tmp / 'old').replace(to))
+                else: undo.append(lambda to=to: to.unlink())
+                (tmp / name).replace(to)
             v = dict(fresh_record('claude', cwd), conversation_id=cid, move=q['token'])
+            def close():
+                if (load(n) or {}).get('move') == q['token']: record(n).unlink()
+                if exists(n): tmux_ok('kill-session', '-t', '=' + n)
+                deadline = time.monotonic() + 15
+                while conversation_open(cid) and time.monotonic() < deadline: time.sleep(0.1)
+                arrange_tabs()
+            undo.append(close)
             open_session(n, argparse.Namespace(claude=False, grok=False, terminal=False), v)
             # Claude exits soon if it can't continue the conversation, and its tab goes with it.
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 if not exists(n): raise SystemExit('Claude stopped right after it was started on %s.' % os.uname().nodename)
                 time.sleep(0.1)
-            ok = True
-        finally:
-            if not ok:
-                if (load(n) or {}).get('move') == q['token']:
-                    record(n).unlink()
-                    if exists(n): tmux_ok('kill-session', '-t', '=' + n)
-                    arrange_tabs()
-                for p in put: p.unlink(missing_ok=True)
-                if old and old.exists(): old.replace(project / (cid + '.jsonl'))
-            shutil.rmtree(str(tmp), ignore_errors=True)
-            if not ok:
-                for p in reversed(made):
-                    try: p.rmdir()
-                    except OSError: pass
-    return {}
+        except BaseException as e:
+            for x in reversed(undo):
+                try: x()
+                except (Exception, SystemExit) as u: failed.append(str(u))
+            if failed: raise SystemExit('%s\nNot everything could be taken back on %s: %s' % (e, os.uname().nodename, '; '.join(failed))) from None
+            raise
+        shutil.rmtree(str(tmp), ignore_errors=True)
+        if q['code']: moved_file(folder).unlink(missing_ok=True)
+    return dict(kept='refs/dev-session/before-move/' + n if old and old['ours'] else None)
 
 def move_arrived(q, _):
     """Target: did receive succeed? Waits for it if it is busy. If not, it must not start the session any more."""
@@ -1383,15 +1587,19 @@ def move_forget(q, _):
     """Source: the session is running on the target now. Its folder and conversation stay."""
     with Lock():
         v = load(q['name'])
+        if q['code']:                                             # so that it can come back to this folder
+            MOVED.mkdir(exist_ok=True)
+            moved_file(q['code']['top']).write_text(json.dumps(left_code(q['code'], q['cid'])))
         if v and v.get('conversation_id') == q['cid'] and not exists(q['name']): record(q['name']).unlink()
         arrange_tabs()
     return {}
 
 MOVE_STEPS = dict(look=move_look, check=move_check, compare=move_compare, send=move_send, receive=move_receive,
-                  arrived=move_arrived, forget=move_forget)
+                  arrived=move_arrived, resume=move_resume, forget=move_forget)
 
 def move_step(step):
     out, body = sys.stdout.buffer, None
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)                  # finish or take back, also if the connection is lost
     try:
         reply = MOVE_STEPS[step](json.loads(sys.stdin.buffer.readline()), sys.stdin.buffer)
         if isinstance(reply, tuple): reply, body = reply
@@ -1429,18 +1637,6 @@ def move_call(where, m, step, q, body=None, timeout=None):
     if code == 2: raise MoveLost('dev-session on %s is too old to move sessions. Run: dev-session upgrade --machine %s' % (where, where if m else 'local'))
     raise MoveLost('Could not reach %s%s' % (where, ': ' + why[-1] if why else '.') if m else 'dev-session failed here%s' % (': ' + why[-1] if why else '.'))
 
-def git_notes(src, a, dst, b):
-    """What the user should know about the code, which is not moved."""
-    if not a and not b: return []
-    if not a or not b: return ['The folder on %s is not a Git project with commits; the one on %s is.' % ((src, dst) if b else (dst, src))]
-    notes = []
-    if a['commit'] != b['commit']:
-        x, y = ('%s%s' % (g['commit'][:9], ' (%s)' % g['branch'] if g['branch'] else '') for g in (a, b))
-        notes.append('Different code: %s has commit %s, %s has %s. Push and pull to make them the same.' % (src, x, dst, y))
-    if a['dirty']: notes.append('Uncommitted changes on %s are not moved.' % src)
-    if b['dirty']: notes.append('There are uncommitted changes on %s.' % dst)
-    return notes
-
 def move(n, a):
     ms = machines()
     def machine(k): return None if k == 'local' else machine_named(k, ms)
@@ -1467,16 +1663,22 @@ def move(n, a):
     # Everything that can be checked is checked before the session is closed.
     q = dict(name=n, token=uuid.uuid4().hex)
     try:
-        look, _ = move_call(here, source, 'look', q, timeout=60)
-        q['cid'], q['folder'] = look['cid'], a.folder or look['rel']
+        look, _ = move_call(here, source, 'look', q, timeout=300)
+        q.update(cid=look['cid'], folder=a.folder or look['rel'], sub=look['sub'], code=look['code'])
         if q['folder'] is None:
             raise SystemExit("%s is in %s, outside the project folder. Say where it goes on %s with --folder DIR." % (n, look['cwd'], there))
-        check, _ = move_call(there, target, 'check', q, timeout=60)
-        if check['copies'] and not move_call(here, source, 'compare', dict(q, copies=check['copies']), timeout=60)[0]['older']:
+        check, _ = move_call(there, target, 'check', q, timeout=300)
+        q.update(old=check['old'], have=check['have'])
+        if not move_call(here, source, 'compare', dict(q, copies=check['copies']), timeout=300)[0]['older']:
             raise SystemExit('%s already has a different copy of this conversation, so it was not moved.' % there)
     except MoveLost as e: raise SystemExit('%s\nNothing was moved.' % e) from None
-    print('Move %s\n  from %s: %s\n  to   %s: %s' % (n, here, look['cwd'], there, check['cwd']))
-    for x in git_notes(here, look['git'], there, check['git']): print('Note: ' + x)
+    print('Move %s\n  from %s: %s\n  to   %s: %s%s' % (n, here, look['cwd'], there, check['cwd'], ' (new worktree)' if check['old'] and check['old']['new'] else ''))
+    c = look['code']
+    if c:
+        print('  code %s at %s%s' % (c['branch'].replace('refs/heads/', '', 1) or 'no branch', c['commit'][:9], ', with uncommitted changes' if look['changes'] else ''))
+        print('Note: files that Git ignores (.env, node_modules, build output) are not moved.')
+        if c['links']: print('Note: the contents of submodules are not moved.')
+    else: print('Note: the folder is not a Git project, so only the conversation is moved, not the files.')
     if not look['saved']: print('Note: no saved conversation was found, so Claude starts a new one there.')
     sys.stdout.flush()
     if not a.yes:
@@ -1487,13 +1689,14 @@ def move(n, a):
     # From here on, finish or go back, also if the terminal is closed.
     before = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGHUP)}
     again = 'dev-session %s%s' % (n, '' if src == 'local' else ' --machine ' + src)
-    body = None
+    body = kept = None
+    print('Moving...', flush=True)
     try:
         sent, body = move_call(here, source, 'send', q)
         start = body.tell()
         if digest(body) != sent['sha']: raise MoveLost('The conversation did not arrive complete from %s.' % here)
         body.seek(start)
-        move_call(there, target, 'receive', dict(q, **sent), body)
+        kept = move_call(there, target, 'receive', dict(q, **sent), body)[0]['kept']
     except (MoveLost, SystemExit) as e:
         arrived = False
         if isinstance(e, MoveLost) and body:                      # the connection was lost, maybe after it had started
@@ -1502,12 +1705,18 @@ def move(n, a):
                 raise SystemExit('%s\nIt is not known whether %s was started on %s. Check with dev-session list when you can reach it.\n'
                                  'If it was not, continue it on %s: %s' % (e, n, there, here, again)) from None
         if not arrived:
-            raise SystemExit('%s\n%s was not moved. Nothing of it is left on %s. Continue it on %s: %s' % (e, n, there, here, again)) from None
-    try: move_call(here, source, 'forget', q, timeout=60)
+            if look['live']:
+                try: move_call(here, source, 'resume', q, timeout=60)
+                except (MoveLost, SystemExit) as x: e = '%s\nIt could not be started again: %s' % (e, x)
+                else: raise SystemExit('%s\n%s was not moved. It is running on %s again, with its files and conversation as they were. Open it with: %s'
+                                       % (e, n, here, again)) from None
+            raise SystemExit('%s\n%s was not moved. Its files and conversation on %s are as they were. Continue it with: %s' % (e, n, here, again)) from None
+    try: move_call(here, source, 'forget', dict(q, code=sent['code']), timeout=60)
     except (MoveLost, SystemExit) as e:
         print('%s\n%s still lists %s too. Remove it there: dev-session rm %s --machine %s' % (e, here, n, n, src), file=sys.stderr)
     for s, h in before.items(): signal.signal(s, h)
     print('Moved %s to %s. Its old folder and conversation on %s are untouched.' % (n, there, here), flush=True)
+    if kept: print('The code that was in the folder on %s is kept there in Git as %s.' % (there, kept), flush=True)
     if a.detach or not interactive():
         print('Open it with: dev-session %s' % n); return
     if not target: attach(n)

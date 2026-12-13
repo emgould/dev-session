@@ -1211,6 +1211,73 @@ class AgentPathAndProjectRoot(MachineHelpers):
         self.assertEqual(self.sessions(), set())
 
 
+class Rename(MachineHelpers):
+    def order(self): return (self.data / 'tab_order').read_text().split()
+    def pid(self, n, sock=None): return self.tmux('display-message', '-p', '-t', '=%s:' % n, '#{pane_pid}', sock=sock).stdout.strip()
+    def pos(self, n): return self.tmux('show-options', '-t', '=%s:' % n, '-qv', '@dev-session-tab-pos').stdout.strip()
+
+    def test_running_agent_keeps_running_and_its_place(self):
+        self.ds('a', '--detach'); self.ds('agent', '--claude', '--detach'); self.ds('c', '--detach')
+        v = self.record('agent'); self.wait_log('claude', 1); pid, pos = self.pid('agent'), self.pos('agent')
+        self.assertEqual(self.ds('rename', 'agent', 'helper').stdout.strip(), 'Renamed agent to helper.')
+        self.assertEqual(self.sessions(), {'a', 'helper', 'c'})
+        self.assertEqual((self.pid('helper'), self.pos('helper')), (pid, pos))   # same process, same tab
+        self.assertEqual(self.order(), ['a', 'helper', 'c'])
+        self.assertEqual(self.record('helper'), v); self.assertFalse((self.data / 'agent.json').exists())
+        self.assertEqual(len(self.log('claude')), 1)                           # not restarted
+
+    def test_stopped_session_continues_under_the_new_name(self):
+        self.ds('agent', '--claude', '--folder', 'work', '--detach')
+        cid = self.record('agent')['conversation_id']; self.wait_log('claude', 1); self.transcript(cid)
+        self.ds('stop', 'agent', '--yes'); self.ds('rename', 'agent', 'helper')
+        self.assertEqual(self.sessions(), set())
+        self.ds('helper', '--detach')
+        self.assertEqual(self.wait_log('claude', 2)[-1], ['--resume', cid])
+        self.assertEqual(self.record('helper')['cwd'], str(self.dev / 'work'))   # the folder keeps its name
+        self.assertTrue((self.dev / 'work').is_dir()); self.assertFalse((self.dev / 'helper').exists())
+
+    def test_restored_after_reboot_under_the_new_name(self):
+        self.ds('agent', '--claude', '--detach'); self.ds('b', '--detach')
+        cid = self.record('agent')['conversation_id']; self.wait_log('claude', 1); self.transcript(cid)
+        self.ds('rename', 'agent', 'helper'); self.kill_server(); self.ds('restore')
+        self.assertEqual(self.sessions(), {'helper', 'b'}); self.assertEqual(self.order(), ['helper', 'b'])
+        self.ds('helper', '--detach')
+        self.assertEqual(self.wait_log('claude', 2)[-1], ['--resume', cid])
+
+    def test_refused_names_change_nothing(self):
+        self.ds('api', '--detach'); self.ds('web', '--detach'); self.ds('old', '--detach'); self.ds('stop', 'old', '--yes')
+        before = (self.sessions(), sorted(f.name for f in self.data.glob('*.json')), self.order())
+        for new, text in (('web', 'already a session named web'), ('old', 'already a session named old'),
+                          ('list', 'is a dev-session command'), ('api', 'already has that name')):
+            self.assertIn(text, self.ds('rename', 'api', new, ok=False).stderr)
+        self.assertIn('Invalid name', self.ds('rename', 'api', 'a.b', ok=False).stderr)
+        self.assertIn('Did you mean api?', self.ds('rename', 'apj', 'x', ok=False).stderr)
+        self.assertIn('rename needs the old and the new name', self.ds('rename', 'api', ok=False).stderr)
+        self.assertEqual((self.sessions(), sorted(f.name for f in self.data.glob('*.json')), self.order()), before)
+
+    def test_on_another_machine(self):
+        self.machines(box='user@box')
+        self.ds('api', '--machine', 'box', '--detach'); self.ds('web', '--machine', 'box', '--detach')
+        pid = self.pid('api', self.rsock)
+        self.ds('rename', 'api', 'shop')                                        # found where it runs
+        self.assertEqual(self.sessions(self.rsock), {'shop', 'web'}); self.assertEqual(self.pid('shop', self.rsock), pid)
+        rdata = self.rhome / '.local/share/dev-session'
+        self.assertTrue((rdata / 'shop.json').exists()); self.assertFalse((rdata / 'api.json').exists())
+        self.assertEqual((rdata / 'tab_order').read_text().split(), ['shop', 'web'])
+        self.ds('stop', 'shop', '--machine', 'box', '--yes')
+        self.ds('rename', 'shop', 'store', '--machine', 'box')                  # stopped: named with --machine
+        self.assertTrue((rdata / 'store.json').exists())
+        self.assertIn('needs --machine M', self.ds('rename', 'nothing', 'x', ok=False).stderr)
+        self.assertEqual(self.sessions(), set())
+
+    def test_from_inside_the_session(self):
+        self.ds('other', '--detach'); self.ds('web', '--terminal', '--detach'); pid = self.pid('web')
+        self.tmux('send-keys', '-t', '=web:', shlex.join([sys.executable, str(BIN), 'rename', 'web', 'shop']), 'Enter')
+        wait_for(lambda: 'Renamed web to shop' in self.tmux('capture-pane', '-p', '-t', '=shop:').stdout, what='the rename')
+        self.assertEqual(self.sessions(), {'other', 'shop'}); self.assertEqual(self.pid('shop'), pid)
+        self.assertTrue((self.data / 'shop.json').exists()); self.assertEqual(self.order(), ['other', 'shop'])
+
+
 class Move(MachineHelpers):
     """dev-session move. box has rhome, as in the other tests; second has a home and tmux of its own."""
     def setUp(self):

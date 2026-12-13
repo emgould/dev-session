@@ -6,6 +6,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # All codeql-action steps must use the same version, so update them together.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
   - package-ecosystem: pip
     directory: /.github/lint
     schedule:

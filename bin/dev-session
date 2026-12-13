@@ -208,7 +208,10 @@ def conversation_exists(agent, cid):
     """True once the agent has saved the conversation, so it can be resumed."""
     if agent == 'claude':
         return any((H / '.claude/projects').glob('*/' + cid + '.jsonl'))
-    return any((H / '.grok/sessions').glob('*/' + cid))
+    # Grok keeps its files in GROK_HOME (default ~/.grok). Grok 2 saves each
+    # conversation in agent-host/sessions/ID; earlier versions in sessions/FOLDER/ID.
+    g = pathlib.Path(os.environ.get('GROK_HOME') or H / '.grok')
+    return (g / 'agent-host/sessions' / cid).is_dir() or any((g / 'sessions').glob('*/' + cid))
 
 def agent_argv(n, v):
     """Command that starts (or continues) the session's program."""

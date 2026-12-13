@@ -84,7 +84,7 @@ class Env(unittest.TestCase):
             p.write_text(body)
             p.chmod(0o755)
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_'))}
+               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_'))}
         env.update(HOME=str(self.home), TMUX_TMPDIR=str(self.sock),
                    REMOTE_HOME=str(self.rhome), REMOTE_TMUX_TMPDIR=str(self.rsock),
                    STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''),
@@ -262,6 +262,39 @@ class Sessions(Env):
         self.ds('stop', 'g', '--yes')
         self.ds('g', '--detach')
         self.assertEqual(self.wait_log('grok', 3)[-1], ['--resume', cid])
+
+    def grok_restart(self, save):
+        """Start a Grok session, let `save` store its conversation, restart it: the arguments Grok got."""
+        self.ds('g', '--grok', '--detach')
+        cid = self.record('g')['conversation_id']
+        self.wait_log('grok', 1)
+        save(cid)
+        self.ds('stop', 'g', '--yes')
+        self.ds('g', '--detach')
+        return cid, self.wait_log('grok', 2)[-1]
+
+    def test_grok_2_conversation_resumes(self):
+        # Grok 2 saves a conversation in agent-host/sessions/ID; starting it again as new is refused.
+        cid, argv = self.grok_restart(lambda c: (self.home / '.grok/agent-host/sessions' / c).mkdir(parents=True))
+        self.assertEqual(argv, ['--resume', cid])
+
+    def test_older_grok_conversation_resumes(self):
+        cid, argv = self.grok_restart(lambda c: (self.home / '.grok/sessions/%2Fsome%2Ffolder' / c).mkdir(parents=True))
+        self.assertEqual(argv, ['--resume', cid])
+
+    def test_grok_conversation_in_grok_home_resumes(self):
+        gh = self.tmp / 'grok-home'
+        self.env['GROK_HOME'] = str(gh)
+        cid, argv = self.grok_restart(lambda c: (gh / 'agent-host/sessions' / c).mkdir(parents=True))
+        self.assertEqual(argv, ['--resume', cid])
+
+    def test_unsaved_grok_conversation_starts_fresh(self):
+        # Other conversations, and a file (not a folder) with the ID, don't count.
+        def save(c):
+            (self.home / '.grok/agent-host/sessions/other-id').mkdir(parents=True)
+            (self.home / '.grok/agent-host/sessions' / (c + '.lock')).touch()
+        cid, argv = self.grok_restart(save)
+        self.assertEqual(argv, ['--session-id', cid])
 
     def test_adopted_agent_without_id_needs_set_id(self):
         self.tmux('new-session', '-d', '-s', 'old')

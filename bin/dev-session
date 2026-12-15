@@ -14,6 +14,10 @@
                                    Its folder goes only if it is empty and dev-session made it
   dev-session rename OLD NEW       give a session a new name; a running agent keeps running.
                                    Its folder, worktree, branch and conversation keep theirs
+  dev-session switch-agent AGENT [NAME]
+                                   hand a session (default: this one) to another agent, e.g. grok,
+                                   with a transcript of the conversation; switching back resumes
+                                   the first agent's own conversation
   dev-session move NAME --to M [--folder DIR] [--yes]
                                    close a Claude session and continue it on machine M (or local),
                                    with its Git branch and uncommitted changes, but not ignored files
@@ -86,7 +90,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename', 'switch-agent']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -206,33 +210,154 @@ def folder_needs_root(a):
 
 
 # ---------------------------------------------------------------- agents
+# Everything dev-session knows about one coding agent is in its class below. To add an agent:
+# write a class with these methods, add it to AGENTS, and add its tests. Nothing else changes:
+# its --NAME option, doctor, /ds and switch-agent all come from AGENTS.
+class Agent:
+    name = label = ''
+
+    def saved(self, cid):
+        """True once the agent has saved conversation cid, so it can be resumed."""
+        raise NotImplementedError
+
+    def start(self, n, cid):  # noqa: ARG002 (an agent that shows a name uses n)
+        """The command that starts a new conversation cid for session n."""
+        return [self.name, '--session-id', cid]
+
+    def resume(self, cid):
+        return [self.name, '--resume', cid]
+
+    def turns(self, cid):
+        """Conversation cid as a list of turns: dict(role='user' | 'assistant' | 'tools', text=...), where a
+        tools turn has one short line per tool call. None if it can't be read. Never changes the agent's files."""
+        raise NotImplementedError
+
+    def with_prompt(self, argv, prompt):
+        """argv, starting or resuming the interactive agent with prompt as the first message."""
+        return [*argv, prompt]
+
+
+def brief(text, width=100):
+    """The first line of text, at most width characters."""
+    line = next((x.strip() for x in str(text).splitlines() if x.strip()), '')
+    return line if len(line) <= width else line[:width - 1] + '…'
+
+class Claude(Agent):
+    name, label = 'claude', 'Claude Code'
+
+    def saved(self, cid):
+        return any((H / '.claude/projects').glob('*/' + cid + '.jsonl'))
+
+    def start(self, n, cid):
+        return ['claude', '--name', n, '--session-id', cid]
+
+    @staticmethod
+    def tool_line(name, args):
+        args = args if isinstance(args, dict) else {}
+        what = next((args[k] for k in ('command', 'file_path', 'path', 'pattern', 'url', 'query', 'prompt', 'skill')
+                     if isinstance(args.get(k), str)), '')
+        return '%s: %s' % (name, brief(what, 120)) if what else name
+
+    @staticmethod
+    def user_text(text):
+        """What the person typed: a slash command as /NAME ARGS, nothing for text the agent added itself."""
+        cmd = re.search(r'<command-name>(.*?)</command-name>', text, re.S)
+        if cmd:
+            args = re.search(r'<command-args>(.*?)</command-args>', text, re.S)
+            return (cmd[1].strip() + ' ' + (args[1].strip() if args else '')).strip()
+        if text.lstrip().startswith(('<system-reminder>', '<local-command-', '<command-message>', '<task-notification>')):
+            return ''
+        return text.strip()
+
+    def turns(self, cid):
+        files = sorted((H / '.claude/projects').glob('*/' + cid + '.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True)
+        if not files: return None
+        out, tools = [], {}                         # tools: tool_use id -> its line in out
+        def add(role, text):
+            if not text: return
+            if out and out[-1]['role'] == role: out[-1]['text'] += ('\n' if role == 'tools' else '\n\n') + text
+            else: out.append(dict(role=role, text=text))
+        with files[0].open(encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try: d = json.loads(line)
+                except ValueError: continue
+                if d.get('type') not in ('user', 'assistant') or d.get('isSidechain') or d.get('isMeta'): continue
+                content = (d.get('message') or {}).get('content')
+                blocks = [{'type': 'text', 'text': content}] if isinstance(content, str) else content or []
+                for b in blocks:
+                    if not isinstance(b, dict): continue
+                    if b.get('type') == 'text':
+                        add('user' if d['type'] == 'user' else 'assistant',
+                            self.user_text(b.get('text', '')) if d['type'] == 'user' else b.get('text', '').strip())
+                    elif b.get('type') == 'tool_use':
+                        add('tools', self.tool_line(b.get('name', 'tool'), b.get('input')))
+                        tools[b.get('id')] = (len(out) - 1, out[-1]['text'].count('\n'))
+                    elif b.get('type') == 'tool_result' and b.get('tool_use_id') in tools:
+                        i, k = tools.pop(b['tool_use_id'])
+                        r = b.get('content')
+                        if isinstance(r, list): r = ' '.join(x.get('text', '') for x in r if isinstance(x, dict))
+                        r = brief(r, 100)
+                        if r:
+                            lines = out[i]['text'].split('\n')
+                            lines[k] += ' → ' + ('error: ' if b.get('is_error') else '') + r
+                            out[i]['text'] = '\n'.join(lines)
+        return out
+
+class Grok(Agent):
+    name, label = 'grok', 'Grok'
+
+    @staticmethod
+    def home():
+        # Grok keeps its files in GROK_HOME (default ~/.grok).
+        return pathlib.Path(os.environ.get('GROK_HOME') or H / '.grok')
+
+    def saved(self, cid):
+        # Grok 2 saves each conversation in agent-host/sessions/ID; earlier versions in sessions/FOLDER/ID.
+        g = self.home()
+        return (g / 'agent-host/sessions' / cid).is_dir() or any((g / 'sessions').glob('*/' + cid))
+
+    def turns(self, cid):
+        # Grok's own export, as Markdown: '## User', '## Assistant' and '## Tools' (one '- ' line per call).
+        if not self.saved(cid): return None
+        try: r = subprocess.run(['grok', 'export', cid], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired): return None
+        if r.returncode: return None
+        out = []
+        for line in r.stdout.splitlines():
+            m = re.fullmatch(r'## (User|Assistant|Tools)\s*', line)
+            if m:
+                out.append(dict(role={'User': 'user', 'Assistant': 'assistant', 'Tools': 'tools'}[m[1]], text=''))
+                continue
+            if out: out[-1]['text'] += line + '\n'
+        for t in out:
+            t['text'] = t['text'].strip()
+            if t['role'] == 'tools': t['text'] = '\n'.join(x[2:] if x.startswith('- ') else x for x in t['text'].splitlines())
+        return [t for t in out if t['text']]
+
+AGENTS = {a.name: a for a in (Claude(), Grok())}
+
 def conversation_exists(agent, cid):
     """True once the agent has saved the conversation, so it can be resumed."""
-    if agent == 'claude':
-        return any((H / '.claude/projects').glob('*/' + cid + '.jsonl'))
-    # Grok keeps its files in GROK_HOME (default ~/.grok). Grok 2 saves each
-    # conversation in agent-host/sessions/ID; earlier versions in sessions/FOLDER/ID.
-    g = pathlib.Path(os.environ.get('GROK_HOME') or H / '.grok')
-    return (g / 'agent-host/sessions' / cid).is_dir() or any((g / 'sessions').glob('*/' + cid))
+    return AGENTS[agent].saved(cid)
 
 def agent_argv(n, v):
     """Command that starts (or continues) the session's program."""
     agent, cid = v['agent'], v.get('conversation_id')
     if agent == 'shell':
         return shell_argv()
-    if agent not in ('claude', 'grok'):
+    if agent not in AGENTS:
         raise SystemExit('Unknown agent ' + agent)
     if not cid:
         raise SystemExit('No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID'
                          % (agent.capitalize(), n, n))
-    # Both agents accept a caller-chosen --session-id, so the ID is known at
+    # Every agent accepts a caller-chosen session ID, so the ID is known at
     # launch. A conversation that was never used has nothing to resume; start
     # it fresh under the same ID.
     # An ID recorded by hand (set-id) may be a title rather than a UUID; it
     # always names an existing conversation.
-    if conversation_exists(agent, cid) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', cid):
-        return [agent, '--resume', cid]
-    return [agent, '--name', n, '--session-id', cid] if agent == 'claude' else [agent, '--session-id', cid]
+    if AGENTS[agent].saved(cid) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', cid):
+        return AGENTS[agent].resume(cid)
+    return AGENTS[agent].start(n, cid)
 
 def check_executable(argv):
     if not shutil.which(argv[0]):
@@ -283,7 +408,7 @@ def sibling_folder(n):
     return cwd.parent / n
 
 def wanted_agent(a):
-    return 'claude' if a.claude else 'grok' if a.grok else 'shell' if a.terminal else None
+    return next((k for k in AGENTS if getattr(a, k, False)), None) or ('shell' if getattr(a, 'terminal', False) else None)
 
 def new_agent(a, default='shell'):
     """The agent for a new session. Call it before making a folder or worktree: a missing agent must leave nothing behind."""
@@ -467,6 +592,170 @@ def rename(old, new):
             t = p.with_suffix('.tmp'); t.write_text(''.join(n + '\n' for n in order)); t.replace(p)
     if live: arrange_tabs()
     print('Renamed %s to %s.' % (old, new))
+
+HANDOFF = 'dev-session switch-agent:'                     # starts the first message to the agent taken over by
+TRANSCRIPT_LIMIT = 150_000                              # characters; older turns are shortened above it
+SHORT_TURN = 600
+HANDOFF_START = float(os.environ.get('DEV_SESSION_HANDOFF_SECONDS', 3))   # an agent that runs this long has started
+
+def handed_turns(agent, cid):
+    """The agent's turns of conversation cid, without the message dev-session started it with."""
+    t = AGENTS[agent].turns(cid) or []
+    return [x for x in t if not (x['role'] == 'user' and x['text'].startswith(HANDOFF))]
+
+def render_turn(agent, t):
+    who = {'user': 'You', 'assistant': AGENTS[agent].label, 'tools': AGENTS[agent].label + ', tools'}[t['role']]
+    body = '\n'.join('- ' + x for x in t['text'].splitlines()) if t['role'] == 'tools' else t['text']
+    return '### %s\n\n%s\n' % (who, body)
+
+def transcript(n, v, target, parts):
+    """The Markdown handed to the target agent. parts: [(agent, cid, turns)], oldest first.
+    Over TRANSCRIPT_LIMIT, recent turns stay whole and older ones are cut short, then left out."""
+    cwd = v['cwd']
+    branch = git('branch', '--show-current', cwd=cwd) if os.path.isdir(cwd) else None
+    where = ('Git branch: %s' % branch) if branch else ('Git: detached HEAD' if git('rev-parse', 'HEAD', cwd=cwd) else 'Not a Git project')
+    head = ['# The conversation so far in session %s' % n, '',
+            'dev-session handed this session over from %s to %s on %s.'
+            % (' and '.join(dict.fromkeys(AGENTS[a].label for a, _, _ in parts)) or 'another agent', AGENTS[target].label,
+               time.strftime('%Y-%m-%d %H:%M')),
+            '', '- Folder: %s' % cwd, '- %s' % where,
+            '- The files on disk are current. Read the ones you need before you act: this transcript only says '
+            'what was done, with one line per tool call and none of their output.', '']
+    items = []                                           # (part index, text, shortened text)
+    for i, (agent, _, turns) in enumerate(parts):
+        for t in turns:
+            full = render_turn(agent, t)
+            short = full if len(full) <= SHORT_TURN else full[:SHORT_TURN].rstrip() + ' … (shortened)\n'
+            items.append([i, full, short])
+    total = sum(len(x[1]) for x in items)
+    if total > TRANSCRIPT_LIMIT:
+        # The newest turns stay whole, up to two thirds of the limit; older ones are cut short.
+        whole = 0
+        for x in reversed(items):
+            whole += len(x[1])
+            if whole > TRANSCRIPT_LIMIT * 2 // 3 and x is not items[-1]: total -= len(x[1]) - len(x[2]); x[1] = x[2]
+        if len(items[-1][1]) > TRANSCRIPT_LIMIT:
+            total -= len(items[-1][1]) - TRANSCRIPT_LIMIT
+            items[-1][1] = items[-1][1][:TRANSCRIPT_LIMIT] + ' … (shortened)\n'
+    dropped = 0
+    while len(items) > 1 and total > TRANSCRIPT_LIMIT:
+        total -= len(items.pop(0)[1]); dropped += 1
+    body, shown = [], None
+    if dropped: body.append('(%d earlier turns are left out to keep this short.)\n' % dropped)
+    for i, text, _ in items:
+        if i != shown:
+            agent, cid, _ = parts[i]
+            body.append('## In %s (conversation %s)\n' % (AGENTS[agent].label, cid)); shown = i
+        body.append(text)
+    if not items: body.append('(Nothing was said yet.)\n')
+    return '\n'.join(head) + '\n' + '\n'.join(body)
+
+def write_private(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True); os.chmod(path.parent, 0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f: f.write(text)
+
+def pane_dead(n):
+    return tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_dead}').strip() == '1'
+
+def switch_agent(n, target):
+    """Hand session n over to agent target, with a transcript of what was said since target last ran it.
+    The name, folder and tab stay. Each agent keeps its own conversation: switching back resumes it."""
+    if target not in AGENTS:
+        raise SystemExit('Unknown agent %s. dev-session knows: %s.%s'
+                         % (target, ', '.join(AGENTS), did_you_mean(target, list(AGENTS))))
+    v = load(n)
+    if not v:
+        if exists(n): raise SystemExit('%s is not a dev-session session, so it has no recorded agent.' % n)
+        raise SystemExit(no_session(n, [(k, None) for k in sorted({*local_names(), *records()})])
+                         + ' If it is on another machine, add --machine M.')
+    source, cid = v['agent'], v.get('conversation_id')
+    if source == 'shell':
+        raise SystemExit('%s is a plain terminal, so it has no conversation to hand over. '
+                         'Start an agent session instead: dev-session NAME --%s' % (n, target))
+    if source == target: raise SystemExit('%s already runs %s.' % (n, AGENTS[target].label))
+    if source not in AGENTS: raise SystemExit('Unknown agent ' + source)
+    if not cid: raise SystemExit('No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID'
+                                 % (AGENTS[source].label, n, n))
+    check_executable([target])
+    pane = os.getenv('TMUX_PANE')
+    inside = exists(n) and pane and tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip() == n
+    print('Switching %s from %s to %s.' % (n, AGENTS[source].label, AGENTS[target].label), flush=True)
+    if inside:
+        # Switching closes the agent this runs under, so a process of its own does it, and reports on the tab.
+        if os.fork(): return
+        os.setsid()
+        log = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2): os.dup2(log, fd)
+    try:
+        with Lock():
+            done = handover(n, target)
+        if inside: tmux_ok('display-message', '-t', '=' + n + ':', '-d', '8000', done)
+        else: print(done)
+    except SystemExit as e:
+        if not inside: raise
+        tmux_ok('display-message', '-t', '=' + n + ':', '-d', '15000', str(e))
+    finally:
+        if inside: os._exit(0)
+
+def handover(n, target):
+    v = load(n)
+    source, cid, cwd = v['agent'], v['conversation_id'], v['cwd']
+    t = '=' + n + ':'
+    live = exists(n)
+    if not live:
+        run('tmux', 'new-session', '-d', '-s', n, '-c', cwd if os.path.isdir(cwd) else str(H), 'exec sleep 86400')
+        arrange_tabs(new=n)
+    # Keep the pane when its program ends, to see whether the new agent started.
+    tmux_ok('set-option', '-p', '-t', t, 'remain-on-exit', 'on')
+    def put_back(why):
+        """Bring back what ran before, and stop with why."""
+        if live:
+            tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd, shlex.join(agent_argv(n, v)))
+            tmux_ok('set-option', '-p', '-t', t, '-u', 'remain-on-exit')
+            raise SystemExit('Not switched: %s %s runs %s again, continuing its conversation.' % (why, n, AGENTS[source].label))
+        tmux_ok('kill-session', '-t', '=' + n); arrange_tabs()
+        raise SystemExit('Not switched: %s Nothing was changed.' % why)
+    old = tmux_out('display-message', '-p', '-t', t, '#{pane_pid}').strip()
+    # Close the old agent first, so its conversation is complete when it is read.
+    tmux_ok('respawn-pane', '-k', '-t', t, "printf 'Switching to %s...\\n'; exec sleep 86400" % AGENTS[target].label)
+    gone = time.monotonic() + 15
+    while live and old.isdigit() and time.monotonic() < gone:
+        try: os.kill(int(old), 0)
+        except ProcessLookupError: break
+        except PermissionError: break
+        time.sleep(0.05)
+    try:
+        segs = list(v.get('segments', []))
+        mine = handed_turns(source, cid)
+        segs.append(dict(agent=source, id=cid, start=min(v.get('segment_start', 0), len(mine)), end=len(mine)))
+        last = max((i for i, s in enumerate(segs) if s['agent'] == target), default=-1)
+        parts, cache = [], {source: (cid, mine)}
+        for s in segs[last + 1:]:
+            if s['end'] <= s['start']: continue
+            turns = cache[s['agent']][1] if cache.get(s['agent'], (None,))[0] == s['id'] else handed_turns(s['agent'], s['id'])
+            cache[s['agent']] = (s['id'], turns)
+            parts.append((s['agent'], s['id'], turns[s['start']:s['end']]))
+        path = D / 'handoffs' / ('%s-%s-to-%s.md' % (n, time.strftime('%Y%m%d-%H%M%S'), target))
+        write_private(path, transcript(n, v, target, parts))
+    except OSError as e:
+        put_back('the transcript could not be written (%s).' % e.strerror)
+    convs = dict(v.get('conversations', {}), **{source: cid})
+    w = dict(v, agent=target, conversation_id=convs.get(target) or str(uuid.uuid4()), conversations=convs,
+             segments=segs[-50:], segment_start=len(handed_turns(target, convs[target])) if target in convs else 0)
+    prompt = ('%s you are taking over session %s from %s. The conversation so far is in %s. Read all of it, then '
+              'the files you need: they are current. Reply with a short summary of where things stand, and wait for '
+              'my next instruction.' % (HANDOFF, n, AGENTS[source].label, path))
+    argv = AGENTS[target].with_prompt(agent_argv(n, w), prompt)
+    tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd if os.path.isdir(cwd) else str(H), shlex.join(argv))
+    started = time.monotonic() + HANDOFF_START
+    while time.monotonic() < started:
+        if pane_dead(n): put_back('%s stopped as soon as it started.' % AGENTS[target].label)
+        time.sleep(0.1)
+    tmux_ok('set-option', '-p', '-t', t, '-u', 'remain-on-exit')
+    tmux_ok('set-option', '-t', t, '-u', WAITING)
+    w['enabled'] = True; save(n, w)
+    return 'Switched %s to %s. It was given the conversation so far: %s' % (n, AGENTS[target].label, path)
 
 def remove_made_folder(cwd, v):
     """After rm: remove the session's folder if dev-session made it and it is empty. Says what happened."""
@@ -908,7 +1197,7 @@ def other_snapshot_services():
 
 def cmd_doctor(snapshots_only):
     if not snapshots_only:
-        for x in ['tmux', 'git', 'ssh', 'claude', 'grok']:
+        for x in ['tmux', 'git', 'ssh', *AGENTS]:
             print('%-7s %s' % (x, shutil.which(x) or 'not found'))
     other = other_snapshot_services()
     if other:
@@ -1472,7 +1761,7 @@ def move_resume(q, _):
         if not v or v.get('conversation_id') != q['cid']: raise SystemExit('%s changed in the meantime.' % q['name'])
         if not exists(q['name']):
             if conversation_open(q['cid']): raise SystemExit('Claude still has the conversation open.')
-            open_session(q['name'], argparse.Namespace(claude=False, grok=False, terminal=False))
+            open_session(q['name'], argparse.Namespace(terminal=False))
     return {}
 
 def unpack(f, cid, to):
@@ -1598,7 +1887,7 @@ def move_receive(q, stdin):
                 while conversation_open(cid) and time.monotonic() < deadline: time.sleep(0.1)
                 arrange_tabs()
             undo.append(close)
-            open_session(n, argparse.Namespace(claude=False, grok=False, terminal=False), v)
+            open_session(n, argparse.Namespace(terminal=False), v)
             # Claude exits soon if it can't continue the conversation, and its tab goes with it.
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
@@ -1866,7 +2155,7 @@ class Popup:
             if len(where) > 1: self.message = '%s runs on %s; add --machine' % (n, ', '.join(where)); return False
             if where: machine = where[0]; argv += ['--machine', machine]
             elif len(argv) == 1:
-                try: check_new_name(n, argparse.Namespace(new=False, claude=False, grok=False, terminal=False, folder=None, cwd=None, wt=None, id=None),
+                try: check_new_name(n, argparse.Namespace(new=False, terminal=False, folder=None, cwd=None, wt=None, id=None),
                                     [(k, m) for k, m, _ in self.sessions()])
                 except SystemExit as e: self.message = str(e); return False
         return self.start(argv, None if machine == 'local' else machine)
@@ -1959,8 +2248,7 @@ def main():
     p.add_argument('command', nargs='?', help=argparse.SUPPRESS)
     p.add_argument('args', nargs='*', help=argparse.SUPPRESS)
     agent = p.add_mutually_exclusive_group()
-    agent.add_argument('--claude', action='store_true', help='run Claude Code')
-    agent.add_argument('--grok', action='store_true', help='run Grok')
+    for k, ag in AGENTS.items(): agent.add_argument('--' + k, action='store_true', help='run ' + ag.label)
     agent.add_argument('--terminal', action='store_true', help='run a plain terminal (the default, except for /ds in an agent)')
     p.add_argument('--folder', metavar='DIR', help="start a new session in DIR, made if needed: relative to the machine's "
                    'project folder, or a full path (default: NAME)')
@@ -1978,7 +2266,7 @@ def main():
     p.add_argument('--id', help=argparse.SUPPRESS)
     p.add_argument('--detach', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--new', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B n: NAME is not a typo
-    p.add_argument('--inherit', choices=['claude', 'grok'], help=argparse.SUPPRESS)   # /ds: the agent it was typed in; also the parent folder
+    p.add_argument('--inherit', choices=list(AGENTS), help=argparse.SUPPRESS)   # /ds: the agent it was typed in; also the parent folder
     p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
     p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
@@ -2062,6 +2350,25 @@ def main():
                                             + [(r['name'], k) for k, rows in found.items() for r in rows or []])
                                  + ' A stopped session on another machine needs --machine M.')
         rename(args[0], args[1]); return
+    if cmd == 'switch-agent':
+        if not 1 <= len(args) <= 2:
+            p.error('switch-agent needs the agent to switch to, and the session if it is not this one: '
+                    'dev-session switch-agent AGENT [NAME]. Agents: %s' % ', '.join(AGENTS))
+        if wanted_agent(a) or a.wt is not None or a.folder: p.error('switch-agent takes the agent as a word, e.g. dev-session switch-agent grok')
+        target = args[0]
+        if len(args) == 2: n = args[1]
+        else:
+            pane = os.getenv('TMUX_PANE')
+            n = pane and tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip()
+            if not n: p.error('not in a session: name it, dev-session switch-agent %s NAME' % target)
+        valid(n)
+        if a.machine is None and not (load(n) or exists(n)):
+            ms = machines()
+            found = remote_sessions(ms)
+            where = [k for k, rows in found.items() if rows and any(r.get('name') == n for r in rows)]
+            if len(where) > 1: raise SystemExit('%s runs on %s; add --machine' % (n, ', '.join(where)))
+            if where: forward(ms[where[0]], ['--machine', 'local'])
+        switch_agent(n, target); return
     if cmd == 'set-id':
         if len(args) != 1 or not a.id: p.error('set-id needs a session name and --id: dev-session set-id NAME --id ID')
         with Lock():
@@ -2076,7 +2383,7 @@ def main():
             if not exists(n): raise SystemExit('Session not running: ' + n)
             if load(n): raise SystemExit('Already registered: ' + n)
             cwd = tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()
-            save(n, dict(agent='claude' if a.claude else 'grok' if a.grok else 'shell', cwd=cwd,
+            save(n, dict(agent=wanted_agent(a) or 'shell', cwd=cwd,
                          conversation_id=a.id, started_at=time.time(), enabled=True))
         return
     if args:

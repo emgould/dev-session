@@ -101,6 +101,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Its folder is removed only if it is empty and dev-session made it. Your files, worktrees, branches and the agent's own history are kept |
 | `dev-session rename OLD NEW` | Give a session a new name, on any machine. A running agent keeps running with its conversation, and the tab keeps its place. Its folder, worktree, branch and conversation keep their names |
+| `dev-session switch-agent AGENT [NAME]` | Hand a session (by default the one you are in) to another agent, such as `grok`, in the same tab and folder. The new agent is given a transcript of the conversation: every message, and one line per tool call. Switching back resumes the first agent's own conversation, with a transcript of what was said since |
 | `dev-session move NAME --to MACHINE` | Close a Claude session and [continue it on another machine](#move-a-session-to-another-machine) with its branch and uncommitted changes, or here with `--to local` |
 | `dev-session machine add` | Find your other machines and pick one to add |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
@@ -193,6 +194,7 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
 - **`/ds rename api shop`** renames a session on this machine. Its agent keeps running.
+- **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
 - **`/ds move api --to homeserver`** continues another Claude session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
@@ -319,6 +321,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests run against a throwaway home folder and tmux socket, never your real sessions. Agents, `ssh` and the init system are replaced by stubs.
+
+To support another coding agent, add a class for it beside `Claude` and `Grok` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds` and `switch-agent` come from that list.
 
 Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -37,9 +37,16 @@ if [ -n "$SSH_NEEDS_KEY" ] && [ ! -e "$STUB_LOG/key-copied" ]; then echo "Permis
 unset TMUX TMUX_PANE                        # like the real ssh
 HOME="$REMOTE_HOME" TMUX_TMPDIR="$REMOTE_TMUX_TMPDIR" exec sh -c "${cmd[*]}"
 '''
+# AGENT-fails in the logs folder: the agent exits at once. AGENT-runs: a script it runs first, once, in its pane.
+AGENT = r'''me=$(basename "$0")
+[ -e "$STUB_LOG/$me-fails" ] && exit 1
+[ -e "$STUB_LOG/$me-runs" ] && { mv "$STUB_LOG/$me-runs" "$STUB_LOG/$me-ran"; sh "$STUB_LOG/$me-ran"; }
+exec sleep 600
+'''
 STUBS = {
-    'claude': LOG + 'exec sleep 600\n',          # agents stay alive like the real thing
-    'grok': LOG + 'exec sleep 600\n',
+    'claude': LOG + AGENT,                       # agents stay alive like the real thing
+    # grok export ID: Markdown from grok-export-ID.md, as the real one prints it
+    'grok': LOG + '[ "$1" = export ] && { cat "$STUB_LOG/grok-export-$2.md" 2>/dev/null; exit; }\n' + AGENT,
     'ssh': SSH,
     'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
     'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
@@ -1276,6 +1283,161 @@ class Rename(MachineHelpers):
         wait_for(lambda: 'Renamed web to shop' in self.tmux('capture-pane', '-p', '-t', '=shop:').stdout, what='the rename')
         self.assertEqual(self.sessions(), {'other', 'shop'}); self.assertEqual(self.pid('shop'), pid)
         self.assertTrue((self.data / 'shop.json').exists()); self.assertEqual(self.order(), ['other', 'shop'])
+
+
+class SwitchAgent(Env):
+    """dev-session switch-agent: the same session, handed to another agent with a transcript."""
+    HANDOFF = 'dev-session switch-agent:'
+
+    def setUp(self):
+        super().setUp()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '0.5'
+
+    def calls(self, agent):
+        return [c for c in self.log(agent) if c[:1] != ['export']]
+
+    def claude_said(self, cid, *turns):
+        """Claude's saved conversation: ('user'|'assistant', text) or ('tool', command, result)."""
+        lines = []
+        for i, t in enumerate(turns):
+            if t[0] == 'tool':
+                lines.append(dict(type='assistant', message=dict(role='assistant', content=[
+                    dict(type='tool_use', id='t%d' % i, name='Bash', input=dict(command=t[1]))])))
+                lines.append(dict(type='user', message=dict(role='user', content=[
+                    dict(type='tool_result', tool_use_id='t%d' % i, content=t[2])])))
+            elif t[0] == 'user':
+                lines.append(dict(type='user', message=dict(role='user', content=t[1])))
+            else:
+                lines.append(dict(type='assistant', message=dict(role='assistant', content=[dict(type='text', text=t[1])])))
+        d = self.home / '.claude/projects/p'; d.mkdir(parents=True, exist_ok=True)
+        (d / (cid + '.jsonl')).write_text(''.join(json.dumps(x) + '\n' for x in lines))
+
+    def grok_said(self, gid, markdown):
+        (self.home / '.grok/agent-host/sessions' / gid).mkdir(parents=True, exist_ok=True)
+        (self.logs / ('grok-export-%s.md' % gid)).write_text(markdown)
+
+    def handoff(self, argv):
+        """The transcript the agent was pointed to by its first message."""
+        self.assertTrue(argv[-1].startswith(self.HANDOFF), argv)
+        path = pathlib.Path(re.search(r'The conversation so far is in (\S+)\. Read', argv[-1])[1])
+        self.assertEqual(path.parent, self.data / 'handoffs')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        return path.read_text()
+
+    def start_claude(self):
+        self.ds('work', '--claude', '--detach')
+        self.wait_log('claude', 1)
+        return self.record('work')['conversation_id']
+
+    def test_both_ways_and_back(self):
+        self.ds('a', '--detach'); cid = self.start_claude(); self.ds('z', '--detach')
+        pos = self.tmux('show-options', '-t', '=work:', '-qv', '@dev-session-tab-pos').stdout.strip()
+        self.claude_said(cid, ('user', 'Remember PELICAN.'), ('tool', 'echo hi', 'hi\nmore'), ('assistant', 'Noted PELICAN.'))
+        r = self.ds('switch-agent', 'grok', 'work')
+        self.assertIn('Switched work to Grok', r.stdout)
+        v = self.record('work'); gid = v['conversation_id']; uuid.UUID(gid)
+        self.assertEqual((v['agent'], v['conversations']), ('grok', {'claude': cid}))
+        argv = wait_for(lambda: self.calls('grok'), what='grok')[-1]
+        self.assertEqual(argv[:2], ['--session-id', gid])
+        text = self.handoff(argv)
+        for part in ('session work', 'from Claude Code to Grok', 'Folder: %s' % (self.dev / 'work'), 'Not a Git project',
+                     'Remember PELICAN.', '- Bash: echo hi → hi', 'Noted PELICAN.', 'files on disk are current'):
+            self.assertIn(part, text)
+        self.assertNotIn('more', text)                                     # no tool output past its first line
+        self.assertEqual(self.sessions(), {'a', 'work', 'z'})               # same session, same tab
+        self.assertEqual(self.tmux('show-options', '-t', '=work:', '-qv', '@dev-session-tab-pos').stdout.strip(), pos)
+        self.assertEqual(self.tmux('display-message', '-p', '-t', '=work:', '#{pane_dead}').stdout.strip(), '0')
+
+        # Grok takes over, with the message it was started with, then says more.
+        self.grok_said(gid, '## User\n\n%s take over\n\n## Assistant\n\nSummary of PELICAN.\n\n## User\n\nNow OTTER.\n\n'
+                            '## Tools\n\n- Edit: notes.txt\n\n## Assistant\n\nWrote OTTER.\n' % self.HANDOFF)
+        self.ds('switch-agent', 'claude', 'work')
+        v = self.record('work')
+        self.assertEqual((v['agent'], v['conversation_id'], v['conversations']), ('claude', cid, {'claude': cid, 'grok': gid}))
+        argv = wait_for(lambda: len(self.calls('claude')) >= 2 and self.calls('claude'), what='claude')[-1]
+        self.assertEqual(argv[:2], ['--resume', cid])                      # its own conversation
+        text = self.handoff(argv)
+        for part in ('Summary of PELICAN.', 'Now OTTER.', '- Edit: notes.txt', 'Wrote OTTER.'): self.assertIn(part, text)
+        self.assertNotIn('Remember PELICAN.', text)                         # Claude has that already
+        self.assertNotIn('take over', text)                                 # nor dev-session's message to Grok
+
+        # Claude goes on; back to Grok: only what Claude said since.
+        self.claude_said(cid, ('user', 'Remember PELICAN.'), ('tool', 'echo hi', 'hi'), ('assistant', 'Noted PELICAN.'),
+                         ('user', '%s back to you' % self.HANDOFF), ('assistant', 'Back: OTTER seen.'), ('user', 'And HERON.'))
+        self.ds('switch-agent', 'grok', 'work')
+        argv = wait_for(lambda: len(self.calls('grok')) >= 2 and self.calls('grok'), what='grok again')[-1]
+        self.assertEqual(argv[:2], ['--resume', gid])
+        text = self.handoff(argv)
+        self.assertIn('Back: OTTER seen.', text); self.assertIn('And HERON.', text)
+        for old in ('Remember PELICAN.', 'Now OTTER.', 'back to you'): self.assertNotIn(old, text)
+
+    def test_long_conversation_is_shortened(self):
+        cid = self.start_claude()
+        turns = [('user' if i % 2 else 'assistant', 'turn-%03d ' % i + 'x' * 3000) for i in range(300)]
+        self.claude_said(cid, *turns)
+        self.ds('switch-agent', 'grok', 'work')
+        text = self.handoff(wait_for(lambda: self.calls('grok'), what='grok')[-1])
+        self.assertLess(len(text), 160_000)
+        self.assertIn('turn-299 ' + 'x' * 3000, text)                       # the newest stay whole
+        self.assertIn('(shortened)', text)
+        self.assertIn('earlier turns are left out', text)
+        self.assertNotIn('turn-000', text)
+
+    def test_refusals_change_nothing(self):
+        self.start_claude(); self.ds('plain', '--detach')
+        before = (self.sessions(), self.record('work'), self.record('plain'))
+        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok. Did you mean grok?'),
+                           (('claude', 'work'), 'work already runs Claude Code'),
+                           (('grok', 'plain'), 'plain is a plain terminal'),
+                           (('grok', 'nope'), 'No session'),
+                           (('grok',), 'not in a session')):
+            self.assertIn(text, self.ds('switch-agent', *args, ok=False).stderr)
+        (self.tmp / 'stubs/grok').unlink()                                  # and any real grok, too
+        path = [d for d in self.env['PATH'].split(os.pathsep) if not os.path.exists(os.path.join(d, 'grok'))]
+        r = self.ds('switch-agent', 'grok', 'work', ok=False, env=dict(self.env, PATH=os.pathsep.join(path)))
+        self.assertIn('Executable not found: grok', r.stderr)
+        self.assertEqual((self.sessions(), self.record('work'), self.record('plain')), before)
+        self.assertEqual(len(self.calls('claude')), 1)                      # never closed
+        self.assertFalse((self.data / 'handoffs').exists())
+
+    def test_agent_that_does_not_start_puts_the_old_one_back(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember KITE.')); before = self.record('work')
+        (self.logs / 'grok-fails').touch()
+        r = self.ds('switch-agent', 'grok', 'work', ok=False)
+        self.assertIn('Not switched: Grok stopped as soon as it started. work runs Claude Code again', r.stderr)
+        self.assertEqual(self.record('work'), before)
+        self.assertEqual(wait_for(lambda: len(self.calls('claude')) >= 2 and self.calls('claude'), what='claude back')[-1],
+                         ['--resume', cid])
+        self.assertEqual(self.tmux('display-message', '-p', '-t', '=work:', '#{pane_dead}').stdout.strip(), '0')
+
+    def test_stopped_session_starts_with_the_other_agent(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember KITE.'))
+        self.ds('stop', 'work', '--yes')
+        self.ds('switch-agent', 'grok', 'work')
+        self.assertIn('work', self.sessions())
+        v = self.record('work'); self.assertEqual((v['agent'], v['enabled']), ('grok', True))
+        self.assertIn('Remember KITE.', self.handoff(wait_for(lambda: self.calls('grok'), what='grok')[-1]))
+
+    def test_from_inside_the_session(self):
+        # Like /ds in an agent: the agent runs switch-agent, which closes that agent.
+        out = self.logs / 'inside.out'
+        (self.logs / 'claude-runs').write_text('%s %s switch-agent grok > %s 2>&1\n' % (sys.executable, BIN, out))
+        self.ds('work', '--claude', '--detach')
+        wait_for(lambda: self.record('work')['agent'] == 'grok', what='the switch')
+        argv = wait_for(lambda: self.calls('grok'), what='grok')[-1]
+        self.assertIn('(Nothing was said yet.)', self.handoff(argv))
+        self.assertIn('Switching work from Claude Code to Grok.', out.read_text())
+        self.assertEqual(self.sessions(), {'work'})
+        # Grok, not the placeholder, runs in the pane. Not by its process name: on Linux the pane's
+        # foreground process is the sh that tmux runs the command with.
+        seen = []
+        def grok_runs():
+            seen[:] = [self.tmux('display-message', '-p', '-t', '=work:',
+                                 '#{pane_dead}|#{pane_current_command}|#{pane_start_command}').stdout.strip()]
+            dead, _, start = seen[0].split('|', 2)
+            return dead == '0' and start.strip('"').startswith('grok ') and 'switch-agent:' in start
+        try: wait_for(grok_runs, what='grok running')
+        except AssertionError: self.fail('pane: %s; grok calls: %s' % (seen, self.calls('grok')))
 
 
 class Move(MachineHelpers):

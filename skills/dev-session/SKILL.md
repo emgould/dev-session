@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | move NAME --to MACHINE | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | switch-agent AGENT | move NAME --to MACHINE | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -19,6 +19,9 @@ Sessions always run on **this** machine, the one you are running on. Never add `
   1. Run `dev-session list --json` and find NAME. If its `state` is `running` or `waiting`, ask the user to confirm, because whatever runs in it is closed. If NAME is the session you are running in, say that this ends your conversation too. If it isn't running or isn't listed, don't ask.
   2. Run `dev-session stop NAME --machine local --yes` or `dev-session rm NAME --machine local --yes` and show the user the result. Stop there; don't switch sessions.
 - **`rename OLD NEW`:** run `dev-session rename OLD NEW --machine local` and show the user the result. Don't ask first: a running agent keeps running. Stop there; don't switch sessions.
+- **`switch-agent AGENT`:** hands the session you are running in to another agent (e.g. `grok` or `claude`), with a transcript of the conversation so far. Switching back later resumes your own conversation.
+  1. Tell the user, in one message, that this conversation ends now and their tab reopens with AGENT, which is given the transcript.
+  2. Then, as your last step, run `dev-session switch-agent AGENT --machine local`. Run nothing after it. If it prints an error instead of "Switching …", show the error.
 - **`move NAME --to MACHINE`:** closes a Claude session and continues it on another machine (`local` is this one), with its Git branch and uncommitted changes but not ignored files such as `.env`.
   1. Run `dev-session` with the arguments as typed, without `--yes`, and with `</dev/null` at the end. It shows what would be moved and stops with "Not moved". Show the user the folders and every note, and ask them to confirm. On any other error, show it and stop.
   2. Run the same command with `--yes --detach` and show the user the result. Stop there; don't switch sessions.

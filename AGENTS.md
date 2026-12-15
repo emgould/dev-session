@@ -76,6 +76,7 @@ Ask them to try these and report anything that goes wrong.
 | What's running? | `dev-session list` |
 | Close a session | Confirm with the user, then `dev-session stop NAME --yes`. `dev-session NAME` continues it later |
 | Rename a session | `dev-session rename OLD NEW`. A running agent keeps running; its folder, worktree, branch and conversation keep their names. If NEW is taken, show the error and ask for another name |
+| Hand a session to another agent | `dev-session switch-agent AGENT NAME` (e.g. `grok`). The tab and folder stay; the new agent gets a transcript of the conversation, not its own history. Switching back resumes the first agent's conversation. If NAME is the session you run in, tell the user first that your conversation ends, and run it last |
 | Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its files and conversation history are kept; its folder is removed only if it is empty and dev-session made it |
 | Move a Claude session to another machine | Run `dev-session move NAME --to MACHINE </dev/null` (`--to local` for this one). It shows what would be moved and stops. Show the user, and after they confirm run it again with `--yes --detach`. Its Git branch and uncommitted changes go along; ignored files such as `.env` don't. The project must have been cloned there once |
 | Add another machine | `dev-session machine add` lists the machines it can find. Ask which one, the account and a short name, then follow step 4 |

@@ -100,6 +100,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session list` | Every session on every machine: running, waiting or offline |
 | `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Its folder is removed only if it is empty and dev-session made it. Your files, worktrees, branches and the agent's own history are kept |
+| `dev-session rename OLD NEW` | Give a session a new name, on any machine. A running agent keeps running with its conversation, and the tab keeps its place. Its folder, worktree, branch and conversation keep their names |
 | `dev-session move NAME --to MACHINE` | Close a Claude session and [continue it on another machine](#move-a-session-to-another-machine) with its branch and uncommitted changes, or here with `--to local` |
 | `dev-session machine add` | Find your other machines and pick one to add |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
@@ -191,6 +192,7 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 - **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
+- **`/ds rename api shop`** renames a session on this machine. Its agent keeps running.
 - **`/ds move api --to homeserver`** continues another Claude session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.

@@ -12,6 +12,8 @@
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
                                    Its folder goes only if it is empty and dev-session made it
+  dev-session rename OLD NEW       give a session a new name; a running agent keeps running.
+                                   Its folder, worktree, branch and conversation keep theirs
   dev-session move NAME --to M [--folder DIR] [--yes]
                                    close a Claude session and continue it on machine M (or local),
                                    with its Git branch and uncommitted changes, but not ignored files
@@ -84,7 +86,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -432,6 +434,39 @@ def rm(n, yes):
             if result and not inside: print(result)
         finally:
             if inside: os._exit(0)
+
+def rename(old, new):
+    """Give session old the name new: its tmux session, record and tab position together.
+    A running agent is not restarted. Its folder, worktree, branch and conversation keep their names."""
+    if new == old: raise SystemExit('%s already has that name.' % old)
+    if new in COMMANDS: raise SystemExit("%s is a dev-session command, so it can't be a session name." % new)
+    # Both locks, in the order open_session and arrange_tabs take them: no start, stop,
+    # restore or tab move can run in between.
+    with Lock(), Lock('.tabs-lock'):
+        v, live = load(old), exists(old)
+        if not v and not live:
+            raise SystemExit(no_session(old, [(k, None) for k in sorted({*local_names(), *records()})])
+                             + ' If it is on another machine, add --machine M.')
+        if load(new) or exists(new):
+            raise SystemExit('There is already a session named %s on %s. Choose another name, or remove that one '
+                             'first: dev-session rm %s' % (new, os.uname().nodename, new))
+        if live and not tmux_ok('rename-session', '-t', '=' + old, new):
+            raise SystemExit('Not renamed: tmux could not rename %s.' % old)
+        if v:
+            try:
+                record(old).replace(record(new))
+            except OSError as e:
+                if live and not tmux_ok('rename-session', '-t', '=' + new, old):
+                    raise SystemExit('Renaming the record of %s failed (%s), and so did putting the tmux session back: '
+                                     'it is now called %s. Run: tmux rename-session -t %s %s'
+                                     % (old, e.strerror, new, new, old)) from None
+                raise SystemExit('Not renamed: the record of %s could not be renamed (%s).' % (old, e.strerror)) from None
+        p = D / 'tab_order'
+        if p.exists():
+            order = [new if n == old else n for n in p.read_text().splitlines()]
+            t = p.with_suffix('.tmp'); t.write_text(''.join(n + '\n' for n in order)); t.replace(p)
+    if live: arrange_tabs()
+    print('Renamed %s to %s.' % (old, new))
 
 def remove_made_folder(cwd, v):
     """After rm: remove the session's folder if dev-session made it and it is empty. Says what happened."""
@@ -2013,6 +2048,20 @@ def main():
     if cmd == 'rm':
         if len(args) != 1: p.error('rm needs one session name: dev-session rm NAME [--yes]')
         valid(args[0]); rm(args[0], a.yes); return
+    if cmd == 'rename':
+        if len(args) != 2: p.error('rename needs the old and the new name: dev-session rename OLD NEW')
+        valid(args[0]); valid(args[1])
+        if a.machine is None and not (load(args[0]) or exists(args[0])):
+            ms = machines()
+            found = remote_sessions(ms)
+            where = [k for k, rows in found.items() if rows and any(r.get('name') == args[0] for r in rows)]
+            if len(where) > 1: raise SystemExit('%s runs on %s; add --machine' % (args[0], ', '.join(where)))
+            if where: forward(ms[where[0]], ['--machine', 'local'])
+            if found:
+                raise SystemExit(no_session(args[0], [(k, None) for k in sorted({*local_names(), *records()})]
+                                            + [(r['name'], k) for k, rows in found.items() for r in rows or []])
+                                 + ' A stopped session on another machine needs --machine M.')
+        rename(args[0], args[1]); return
     if cmd == 'set-id':
         if len(args) != 1 or not a.id: p.error('set-id needs a session name and --id: dev-session set-id NAME --id ID')
         with Lock():

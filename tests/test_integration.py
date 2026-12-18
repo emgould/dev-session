@@ -2045,10 +2045,11 @@ class ToolKeys(Env):
         self.key('<'); wait_for(lambda: place() == '1 1', what='window moved left, still current')
         self.key('>'); wait_for(lambda: place() == '2 1', what='window moved right, still current')
         def panes(): return self.tmux('list-panes', '-t', wid, '-F', '#{pane_index} #{pane_at_left} #{pane_at_top} #{pane_active} #{pane_current_path}').stdout.splitlines()
-        self.key('|'); wait_for(lambda: len(panes()) == 2, what='side by side split')
-        self.assertIn('1 1 1 1 %s' % folder, panes())                # new pane on the left, current, same folder
-        self.key('-'); wait_for(lambda: len(panes()) == 3, what='top and bottom split')
-        self.assertIn('2 1 0 1 %s' % folder, panes())                # below the left pane, same folder
+        # Until a new pane's shell has changed folder, tmux reports the server's folder: wait for it.
+        self.key('|'); wait_for(lambda: '1 1 1 1 %s' % folder in panes(), what='new pane on the left, current, same folder')
+        self.assertEqual(len(panes()), 2)
+        self.key('-'); wait_for(lambda: '2 1 0 1 %s' % folder in panes(), what='new pane below the left one, same folder')
+        self.assertEqual(len(panes()), 3)
         self.key('W'); wait_for(lambda: self.tmux('show-window-options', '-v', '-t', wid, 'window-size').stdout.strip() == 'latest', what='window size')
 
     def test_settings(self):

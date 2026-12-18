@@ -1,0 +1,79 @@
+dev-session cheat sheet                     q closes, arrows and Space scroll, /word searches
+
+Press Ctrl+B, release it, then the key. "Ctrl+B ?" means: Ctrl+B, then ?.
+
+DEV-SESSION KEYS
+  Ctrl+B h              Shortcuts menu
+  Ctrl+B ?              This cheat sheet
+  Ctrl+B j              Open a session on any machine, or type a command
+  Ctrl+B n              New session
+  Ctrl+B X              Close this session (Shift+X)
+  Ctrl+B l              Previous session
+  Ctrl+B r              Reload the tmux config
+  Ctrl+B t              Scratch terminal in a popup; press again to hide it
+  Ctrl+B y              Files in a popup (needs yazi)
+  Ctrl+B b              Files beside this pane; press again to close (needs yazi)
+  Ctrl+B v              Open a file in Vim (needs vim)
+  Ctrl+B g              Show a Markdown file (needs glow)
+  Ctrl+\                Terminal below: open, hide, show. Type exit in it to close it
+  Ctrl+Shift+Left       Move this session's tab left
+  Ctrl+Shift+Right      Move this session's tab right
+  Alt+B                 Same as Ctrl+B (Option+B on a Mac, with Option set to Esc+/Meta)
+  Click a tab           Switch to that session; click a window name to switch window
+  Mouse                 Click a pane to select it, drag a border to resize, scroll to see history
+
+  iTerm2 on a Mac, once added (README, "iTerm2 setup"):
+  Cmd+B                 Same as Ctrl+B
+  Shift+Enter           New line in Claude Code (Ctrl+J works without setup)
+  Cmd+Shift+V           Paste a copied image or Finder files into a session on any machine
+
+  Missing yazi, glow or vim? See README, "Optional tools".
+
+TMUX KEYS
+  Sessions
+  Ctrl+B d              Detach. Everything keeps running
+  Ctrl+B s              Session picker
+  Ctrl+B ( and )        Previous and next session
+
+  Windows
+  Ctrl+B c              New window
+  Ctrl+B ,              Rename window
+  Ctrl+B p              Previous window (Ctrl+B n is New session here: use w or a number)
+  Ctrl+B 0 ... 9        Window by number
+  Ctrl+B w              Window and pane picker
+  Ctrl+B &              Close window
+
+  Panes
+  Ctrl+B %              Split left and right
+  Ctrl+B "              Split top and bottom
+  Ctrl+B arrow          Move to the pane in that direction
+  Ctrl+B o              Next pane
+  Ctrl+B ;              Last pane
+  Ctrl+B Ctrl+arrow     Resize the pane a little (hold Ctrl and repeat)
+  Ctrl+B Alt+arrow      Resize the pane more
+  Ctrl+B z              Zoom the pane to full window, and back
+  Ctrl+B Space          Next layout
+  Ctrl+B { and }        Swap the pane with the previous or next
+  Ctrl+B !              Move the pane to its own window
+  Ctrl+B q              Show pane numbers
+  Ctrl+B x              Close pane
+
+  Copy mode and scrolling
+  Ctrl+B [              Copy mode: scroll with arrows or PageUp, q leaves
+  Ctrl+B PageUp         Copy mode, one page up
+  In copy mode          Space starts a selection, Enter copies, / and ? search
+  Ctrl+B ]              Paste what was copied
+
+  Other
+  Ctrl+B :              tmux command prompt
+  Ctrl+B : list-keys    Every key tmux knows (Ctrl+B ? used to show this)
+  Ctrl+B ~              Recent tmux messages
+
+TMUX COMMANDS
+  tmux ls                          List sessions (dev-session list shows every machine)
+  dev-session rename OLD NEW       Rename a session (not Ctrl+B $, which dev-session doesn't see)
+  tmux attach -t NAME              Attach to a session (dev-session NAME does this for you)
+  tmux kill-session -t NAME        Close a session (dev-session stop NAME for dev-session ones)
+  tmux list-keys                   Every key
+  tmux source-file ~/.tmux.conf    Reload the config (Ctrl+B r)
+  tmux show -g                     Current settings

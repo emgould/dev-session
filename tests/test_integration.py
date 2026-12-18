@@ -1935,6 +1935,124 @@ class TmuxConfig(Env):
         self.assertEqual(self.record('fromkey')['agent'], 'shell')
 
 
+class ToolKeys(Env):
+    '''Ctrl+B y, b, v, g, t, r and ? from config/tmux.conf, pressed in a real tmux client.'''
+    def start(self, tools=()):
+        '''Load the config with only the given tools (stubs) on the tmux server's PATH.'''
+        bin_ = self.tmp / 'tools'; bin_.mkdir(exist_ok=True)
+        sleep = shutil.which('sleep', path=self.env['PATH'])
+        for name in tools:
+            p = bin_ / name
+            p.write_text('#!/bin/sh\nprintf "%%s\\n" "$@" > "$STUB_LOG/%s.args"\necho %s-stub\nexec %s 600\n' % (name, name, sleep))
+            p.chmod(0o755)
+        # tmux runs key commands with its global PATH. Give it only the programs the keys use, so a real
+        # yazi, glow or vim (often in the same folder as tmux or less) is never found.
+        for name in ('tmux', 'less'):
+            (bin_ / name).symlink_to(shutil.which(name, path=self.env['PATH']))
+        (self.home / '.tmux.conf').write_text('source-file "%s"\n' % (ROOT / 'config/tmux.conf'))
+        cfg = self.home / '.config/tmux-session-manager'; shutil.copy(ROOT / 'config/keys.txt', cfg / 'keys.txt')
+        r = self.tmux('-f', str(self.home / '.tmux.conf'), 'new-session', '-d', '-s', 'api', '-x', '200', '-y', '28')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.tmux('set-environment', '-g', 'PATH', str(bin_))
+        self.tmux('set-option', '-g', 'display-time', '10000')   # long enough to read the message off the screen
+        self.screen, self.press = self.attach_in_tmux('api')
+
+    def panes(self):
+        return self.tmux('list-panes', '-t', 'api:', '-F', '#{pane_id} #{pane_at_left} #{@dev-session-yazi}').stdout.splitlines()
+
+    def key(self, key):
+        self.press('C-b'); self.press(key)
+
+    def test_keys_are_bound_and_in_the_menu(self):
+        self.start()
+        keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
+        for key, text in (('y', 'yazi'), ('b', 'yazi --client-id 1'), ('v', 'vim'), ('g', 'glow -p'),
+                          ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
+            self.assertIn(text, keys[key], key)
+        for key in 'ybvgtr?':
+            self.assertIn('(Ctrl+B %s)' % key, keys['h'])
+        self.key('h'); wait_for(lambda: 'Files in a popup: yazi (Ctrl+B y)' in self.screen(), what='menu')
+        self.press('y'); wait_for(lambda: 'yazi is not installed' in self.screen(), what='message from the menu')
+
+    def test_missing_tool_shows_a_message_instead_of_a_pane(self):
+        self.start()
+        for key, tool in (('y', 'yazi'), ('b', 'yazi'), ('v', 'vim'), ('g', 'glow')):
+            before = self.panes()
+            self.key(key)
+            msg = '%s is not installed: see README, Optional tools' % tool
+            wait_for(lambda msg=msg: msg in self.screen(), what=tool + ' message')
+            self.assertEqual(self.panes(), before)
+            self.press('Escape'); wait_for(lambda: 'is not installed' not in self.screen(), what='message gone')
+
+    def test_b_opens_yazi_beside_and_closes_only_that_pane(self):
+        self.start(['yazi'])
+        self.tmux('set-option', '-g', 'pane-base-index', '1')       # as some people's own config sets it
+        self.press('C-\\'); wait_for(lambda: len(self.panes()) == 2, what='terminal below')
+        before = [p.split()[0] for p in self.panes()]
+        self.key('b'); wait_for(lambda: len(self.panes()) == 3, what='yazi pane')
+        yazi = [p.split() for p in self.panes() if p.split()[0] not in before]
+        self.assertEqual(yazi[0][1:], ['1', '1'])                   # at the left, marked
+        wait_for(lambda: (self.logs / 'yazi.args').exists(), what='yazi started')
+        self.assertEqual((self.logs / 'yazi.args').read_text().split(), ['--client-id', '1'])
+        self.tmux('select-pane', '-t', before[0])                     # from another pane: it still closes yazi
+        self.key('b'); wait_for(lambda: len(self.panes()) == 2, what='yazi closed')
+        self.assertEqual([p.split()[0] for p in self.panes()], before)
+        self.key('b'); wait_for(lambda: len(self.panes()) == 3, what='yazi again')
+        self.key('h'); wait_for(lambda: 'Files beside: yazi (Ctrl+B b)' in self.screen(), what='menu')
+        self.press('b'); wait_for(lambda: len(self.panes()) == 2, what='yazi closed from the menu')
+
+    def test_y_and_g_run_the_tool(self):
+        self.start(['yazi', 'glow'])
+        self.key('y'); wait_for(lambda: 'yazi-stub' in self.screen(), what='yazi popup')
+        self.assertEqual(len(self.panes()), 1)
+        self.press('C-c'); wait_for(lambda: 'yazi-stub' not in self.screen(), what='popup closed')
+        self.key('g'); wait_for(lambda: 'File path:' in self.screen(), what='prompt')
+        self.press('-l', 'notes.md'); self.press('Enter')
+        wait_for(lambda: (self.logs / 'glow.args').exists(), what='glow started')
+        self.assertEqual((self.logs / 'glow.args').read_text().split(), ['-p', 'notes.md'])
+        self.assertEqual(len(self.panes()), 2)
+
+    def test_t_shows_and_hides_a_scratch_terminal(self):
+        self.start()
+        self.addCleanup(subprocess.run, ['tmux', '-S', str(self.sock / ('tmux-%d' % os.getuid()) / 'scratch'), 'kill-server'], capture_output=True)
+        def scratch_clients(): return self.tmux('-L', 'scratch', 'list-clients').stdout.strip()
+        self.key('t'); wait_for(scratch_clients, what='scratch popup')
+        self.key('t'); wait_for(lambda: not scratch_clients(), what='scratch hidden')
+        self.assertIn('scratch', self.tmux('-L', 'scratch', 'list-sessions', '-F', '#S').stdout.split())   # still running
+        self.key('t'); wait_for(scratch_clients, what='scratch shown again')
+
+    def test_question_mark_opens_the_cheat_sheet(self):
+        self.start()
+        self.key('?'); wait_for(lambda: 'dev-session cheat sheet' in self.screen(), what='cheat sheet')
+        self.press('q'); wait_for(lambda: 'dev-session cheat sheet' not in self.screen(), what='sheet closed')
+
+    def test_r_reloads_the_config(self):
+        self.start()
+        self.tmux('bind-key', 'j', 'display-message', 'changed')
+        self.key('r'); wait_for(lambda: 'Config reloaded!' in self.screen(), what='reload message')
+        self.assertIn('dev-session --popup open', self.tmux('list-keys', '-T', 'prefix', 'j').stdout)
+
+
+class CheatSheet(unittest.TestCase):
+    '''config/keys.txt lists every key config/tmux.conf binds, so it can't drift from it.'''
+    def test_every_bound_key_is_in_the_sheet(self):
+        sheet = (ROOT / 'config/keys.txt').read_text()
+        conf = (ROOT / 'config/tmux.conf').read_text()
+        names = {'MouseDown1Status': 'Click a tab', "'C-\\'": 'Ctrl+\\'}
+        found = []
+        for m in re.finditer(r'^bind-key( -n)? (\S+)', conf, re.M):
+            key = m.group(2)
+            if key in names: want = names[key]
+            elif m.group(1): want = key.replace('C-', 'Ctrl+').replace('S-', 'Shift+').replace('M-', 'Alt+').replace('Alt+b', 'Alt+B')
+            else: want = 'Ctrl+B ' + key
+            found.append(want)
+            self.assertIn('  %s ' % want, sheet, 'config/tmux.conf binds %s but config/keys.txt has no %r' % (key, want))
+        self.assertGreaterEqual(len(found), 15)
+        self.assertIn('  Alt+B ', sheet)                               # prefix2
+        for key in re.findall(r'\(Ctrl\+B (\S+)\)', conf):            # the Ctrl+B h menu
+            self.assertIn('  Ctrl+B %s ' % key, sheet)
+
+
 class PopupKeys(MachineHelpers):
     '''Ctrl+B j and n, pressed in a real tmux client.'''
     def start(self, *others):

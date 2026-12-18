@@ -2032,15 +2032,43 @@ class ToolKeys(Env):
         self.key('r'); wait_for(lambda: 'Config reloaded!' in self.screen(), what='reload message')
         self.assertIn('dev-session --popup open', self.tmux('list-keys', '-T', 'prefix', 'j').stdout)
 
+    def test_window_and_split_keys(self):
+        self.start()
+        folder = self.tmp / 'my folder'; folder.mkdir()
+        self.tmux('new-window', '-t', 'api:', '-c', str(folder))
+        def windows(): return self.tmux('list-windows', '-t', 'api:', '-F', '#I #{window_active}').stdout.split('\n')[:-1]
+        self.assertEqual(windows(), ['1 0', '2 1'])                  # numbered from 1
+        wid = self.tmux('display-message', '-p', '-t', 'api:', '#{window_id}').stdout.strip()
+        def place(): return self.tmux('display-message', '-p', '-t', wid, '#I #{window_active}').stdout.strip()
+        self.key('<'); wait_for(lambda: place() == '1 1', what='window moved left, still current')
+        self.key('>'); wait_for(lambda: place() == '2 1', what='window moved right, still current')
+        def panes(): return self.tmux('list-panes', '-t', wid, '-F', '#{pane_index} #{pane_at_left} #{pane_at_top} #{pane_active} #{pane_current_path}').stdout.splitlines()
+        self.key('|'); wait_for(lambda: len(panes()) == 2, what='side by side split')
+        self.assertIn('1 1 1 1 %s' % folder, panes())                # new pane on the left, current, same folder
+        self.key('-'); wait_for(lambda: len(panes()) == 3, what='top and bottom split')
+        self.assertIn('2 1 0 1 %s' % folder, panes())                # below the left pane, same folder
+        self.key('W'); wait_for(lambda: self.tmux('show-window-options', '-v', '-t', wid, 'window-size').stdout.strip() == 'latest', what='window size')
+
+    def test_settings(self):
+        self.start()
+        def opt(*a): return self.tmux('show-options', '-v', *a).stdout.strip()
+        self.assertIn(opt('-s', 'default-terminal'), ('tmux-256color', 'screen-256color'))
+        self.assertEqual((opt('-g', 'base-index'), opt('-gw', 'pane-base-index'), opt('-s', 'exit-empty'), opt('-s', 'set-clipboard')), ('1', '1', 'off', 'on'))
+        for table in ('copy-mode', 'copy-mode-vi'):
+            self.assertIn('copy-selection-and-cancel', self.tmux('list-keys', '-T', table, 'MouseDragEnd1Pane').stdout)
+        self.tmux('source-file', str(ROOT / 'config/tmux.conf'))     # reloading doesn't add the same entries again
+        self.assertEqual(opt('-s', 'terminal-features').splitlines().count('xterm*:clipboard'), 1)
+        self.assertEqual(opt('-g', 'update-environment').splitlines().count('TERM_PROGRAM'), 1)
+
 
 class CheatSheet(unittest.TestCase):
     '''config/keys.txt lists every key config/tmux.conf binds, so it can't drift from it.'''
     def test_every_bound_key_is_in_the_sheet(self):
         sheet = (ROOT / 'config/keys.txt').read_text()
         conf = (ROOT / 'config/tmux.conf').read_text()
-        names = {'MouseDown1Status': 'Click a tab', "'C-\\'": 'Ctrl+\\'}
+        names = {'MouseDown1Status': 'Click a tab', "'C-\\'": 'Ctrl+\\', 'MouseDragEnd1Pane': 'Drag with the mouse'}
         found = []
-        for m in re.finditer(r'^bind-key( -n)? (\S+)', conf, re.M):
+        for m in re.finditer(r'^bind-key( -n| -T \S+)? (\S+)', conf, re.M):
             key = m.group(2)
             if key in names: want = names[key]
             elif m.group(1): want = key.replace('C-', 'Ctrl+').replace('S-', 'Shift+').replace('M-', 'Alt+').replace('Alt+b', 'Alt+B')

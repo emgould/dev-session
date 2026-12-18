@@ -10,6 +10,11 @@ DEV-SESSION KEYS
   Ctrl+B X              Close this session (Shift+X)
   Ctrl+B l              Previous session
   Ctrl+B r              Reload the tmux config
+  Ctrl+B <              Move this window left
+  Ctrl+B >              Move this window right
+  Ctrl+B |              Split side by side, new pane on the left, same folder
+  Ctrl+B -              Split top and bottom, same folder
+  Ctrl+B W              Size this window for the terminal used last, not the largest
   Ctrl+B t              Scratch terminal in a popup; press again to hide it
   Ctrl+B y              Files in a popup (needs yazi)
   Ctrl+B b              Files beside this pane; press again to close (needs yazi)
@@ -21,6 +26,7 @@ DEV-SESSION KEYS
   Alt+B                 Same as Ctrl+B (Option+B on a Mac, with Option set to Esc+/Meta)
   Click a tab           Switch to that session; click a window name to switch window
   Mouse                 Click a pane to select it, drag a border to resize, scroll to see history
+  Drag with the mouse   Select text; letting go copies it to your clipboard
 
   iTerm2 on a Mac, once added (README, "iTerm2 setup"):
   Cmd+B                 Same as Ctrl+B
@@ -39,7 +45,7 @@ TMUX KEYS
   Ctrl+B c              New window
   Ctrl+B ,              Rename window
   Ctrl+B p              Previous window (Ctrl+B n is New session here: use w or a number)
-  Ctrl+B 0 ... 9        Window by number
+  Ctrl+B 1 ... 9        Window by number (they start at 1)
   Ctrl+B w              Window and pane picker
   Ctrl+B &              Close window
 

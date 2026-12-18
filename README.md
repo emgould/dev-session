@@ -133,6 +133,10 @@ Press **Ctrl+B**, release it, then press:
 | `s` | Session picker |
 | `l` | Previous session |
 | `c` | New window |
+| `<` / `>` | Move the current window left or right |
+| `\|` | Split side by side, new pane on the left, in the same folder |
+| `-` | Split top and bottom, in the same folder |
+| `W` | Size this window for the terminal you used last, instead of the largest |
 | `d` | Detach. Everything keeps running |
 | `t` | Scratch terminal in a popup. Press again to hide it; it keeps running |
 | `y` | Files in a popup ([yazi](#optional-tools)) |
@@ -141,7 +145,9 @@ Press **Ctrl+B**, release it, then press:
 | `g` | Type a Markdown file name and show it beside the current pane ([glow](#optional-tools)) |
 | `r` | Reload the tmux config |
 
-Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r` and `g` replace tmux's clock, redraw and (in newer tmux) window-move keys.
+Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r`, `g`, `<`, `>` and `-` replace tmux's clock, redraw, (in newer tmux) window-move, window and pane menus, and delete-buffer keys. Windows and panes are numbered from 1.
+
+**Copy:** drag with the mouse to select text; letting go copies it to the clipboard of the terminal you type in, also over SSH.
 
 **Ctrl+\\** on its own opens a terminal below the current pane. Press it again to hide the terminal (whatever runs in it keeps running) and again to show it. Type `exit` in it to close it.
 

@@ -102,7 +102,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Its folder is removed only if it is empty and dev-session made it. Your files, worktrees, branches and the agent's own history are kept |
 | `dev-session rename OLD NEW` | Give a session a new name, on any machine. A running agent keeps running with its conversation, and the tab keeps its place. Its folder, worktree, branch and conversation keep their names |
 | `dev-session switch-agent AGENT [NAME]` | Hand a session (by default the one you are in) to another agent, such as `grok`, in the same tab and folder. The new agent is given a transcript of the conversation: every message, and one line per tool call. Switching back resumes the first agent's own conversation, with a transcript of what was said since |
-| `dev-session move NAME --to MACHINE` | Close a Claude session and [continue it on another machine](#move-a-session-to-another-machine) with its branch and uncommitted changes, or here with `--to local` |
+| `dev-session move NAME --to MACHINE` | Close an agent session and [continue it on another machine](#move-a-session-to-another-machine), or here with `--to local`. From a worktree, its branch and uncommitted changes can go along |
 | `dev-session machine add` | Find your other machines and pick one to add |
 | `dev-session machine add NAME HOST [--run-as USER]` | Set up and register another machine |
 | `dev-session machine list` | Registered machines and whether each is reachable |
@@ -222,7 +222,7 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
 - **`/ds rename api shop`** renames a session on this machine. Its agent keeps running.
 - **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
-- **`/ds move api --to homeserver`** continues another Claude session on that machine. It can't move the session you type it in.
+- **`/ds move api --to homeserver`** continues another session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 
@@ -264,24 +264,38 @@ dev-session move api --to homeserver   # continue it there
 dev-session move api --to local        # bring it back to this machine
 ```
 
-Run it from the machine you added the others on. It works in any direction, also between two other machines:
+Run it from the machine you added the others on. It works in any direction, also between two other machines. It checks both machines, shows what it will do and asks (`--yes` skips the question). Then it closes the session, sends it over SSH and continues it there. Move it when the agent is idle: a reply or command that is still running is cut off.
 
-1. It checks both machines, shows what will be moved and asks (`--yes` skips the question).
-2. It closes the session. Move it when Claude is idle: a reply or command that is still running is cut off.
-3. It sends the Git branch, its commits and your uncommitted changes over SSH. Nothing has to be pushed first.
-4. It makes the worktree on the other machine, or brings the one that is there up to date. Uncommitted changes are still uncommitted there.
-5. It copies the conversation and continues it there.
+**What moves depends on the folder the session is in:**
 
-**If a step fails,** what was done on the other machine is taken back and the session is started again where it was. Its files, branch and conversation are only read, never changed. If the connection is lost and `move` can't find out whether the session was started on the other machine, it doesn't start a second one; it tells you how to check and continue.
+- **The project's main folder** (e.g. `~/dev/shop`, not a worktree): only the conversation. It continues in the folder of the same name on the other machine, as that folder is: whatever its branch, its uncommitted changes, or other sessions working there. Your code stays where it is; push and pull it as you normally would. Before you confirm, `move` shows the branch on each machine, and which other sessions use that folder there.
+- **A worktree** (e.g. `~/dev/shop-wt-api`, made with `--wt`): `move` asks which you want.
+
+  ```
+  api is in a Git worktree of shop, on branch api. On homeserver, continue it
+    1) in shop, as that folder is there: only the conversation moves
+    2) in shop-wt-api, with branch api, its commits and uncommitted changes
+  Choose 1 or 2:
+  ```
+
+  Choose without the question with `--conversation-only` (1) or `--with-code` (2). With `--yes`, or without a terminal (an agent running it), it takes 2 and says so.
+- **Not a Git project:** only the conversation. The folder has to exist there.
+
+**With its code,** `move` sends the branch, its commits and your uncommitted changes. Nothing has to be pushed first. It makes the worktree on the other machine, or brings the one that is there up to date. Uncommitted changes are still uncommitted there.
 
 - **Files that Git ignores are not moved:** `.env`, `node_modules`, build output. In a new worktree, set those up again.
 - **The project has to be on the other machine once** (`git clone`). After that its worktrees are made for you.
-- **Nothing there is overwritten.** It refuses if the folder there has uncommitted changes, is on another branch, or has commits that yours doesn't.
+- **Nothing there is overwritten.** It refuses if the folder there has changes to files Git tracks, is on another branch, has commits that yours doesn't, or another session is open in it. Files there that Git doesn't track stay as they are, unless one has the same name as a file that comes along: then it names them and refuses. Each refusal says why and what to run instead.
 - **The old folder stays.** You can move the session back to it if you didn't change it in the meantime. What was in it is then kept in Git as `refs/dev-session/before-move/NAME`.
-- **The folder** is the same one inside that machine's project folder. Add `--folder DIR` for another. If it isn't a Git project, only the conversation is moved and the folder has to exist.
-- **Only Claude sessions can be moved,** not Grok or plain terminals.
+- **The folder** is the same one inside that machine's project folder. Add `--folder DIR` for another.
+
+**The conversation:** Claude's own conversation is copied, so Claude continues it as it was. Grok gets a transcript instead, not its internal state: it continues in a new Grok conversation there, which starts by reading what was said and done so far (as with [switch-agent](#everyday-use)). Grok's own files are only read.
+
+**If a step fails,** what was done on the other machine is taken back and the session is started again where it was. Its files, branch and conversation are only read, never changed. If the connection is lost and `move` can't find out whether the session was started on the other machine, it doesn't start a second one; it tells you how to check and continue.
+
+- **Plain terminals can't be moved:** they have no conversation.
 - **Run it from another terminal or session,** not from the one you are moving.
-- **Both machines need a version with `move`:** `dev-session upgrade --machine all`.
+- **Both machines need the same version:** `dev-session upgrade --machine all`.
 
 A running session is found on whichever machine it is on. For one you stopped on another machine, add `--machine M`.
 
@@ -295,6 +309,8 @@ dev-session machine add homeserver me@homeserver   # or me@homeserver.your-tailn
 ```
 
 To move a machine you already added over to Tailscale, run `machine add` again with the same name and the new host. Its sessions keep running.
+
+`machine add` lists your Tailscale machines by name. If a name doesn't resolve on this machine (it doesn't use Tailscale's DNS), it lists that machine's Tailscale address instead, which works without it.
 
 SSH works over Tailscale as usual: key login set up by `machine add` (on a Mac, turn on Remote Login), or [Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh) on Linux, which needs no keys. With Tailscale SSH, use an `accept` rule, not `check`: `check` asks you to sign in again in a browser from time to time, and `dev-session` connects without a terminal, so it would show the machine as `unreachable` until you do.
 
@@ -351,7 +367,7 @@ python3 -m unittest discover -s tests -v
 
 The tests run against a throwaway home folder and tmux socket, never your real sessions. Agents, `ssh` and the init system are replaced by stubs.
 
-To support another coding agent, add a class for it beside `Claude` and `Grok` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds` and `switch-agent` come from that list.
+To support another coding agent, add a class for it beside `Claude` and `Grok` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds`, `switch-agent` and `move` come from that list. `move` hands it a transcript, as `switch-agent` does, unless its class copies its own conversation files the way `Claude` does (`copies_files`).
 
 Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

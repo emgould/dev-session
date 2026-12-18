@@ -21,6 +21,7 @@ cfg="$HOME/.config/tmux-session-manager"
 mkdir -p "$cfg" "$HOME/.local/bin"
 printf '%s\n' "$src" > "$cfg/source"
 install -m 644 config/tmux.conf "$cfg/tmux.conf"
+install -m 644 config/keys.txt "$cfg/keys.txt"
 install -m 755 bin/dev-session "$HOME/.local/bin/dev-session"
 # /dev-session and /ds for Claude Code and Grok (Grok also reads ~/.claude/skills).
 # A skill of the same name that we did not install is left alone.

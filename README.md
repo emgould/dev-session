@@ -126,13 +126,28 @@ Press **Ctrl+B**, release it, then press:
 | Key | Action |
 | --- | --- |
 | `h` | Shortcuts menu |
+| `?` | Cheat sheet: every dev-session key and the common tmux ones. `q` closes it |
 | `j` | Open a session on any machine, or type a command |
 | `n` | New session |
 | `Shift+X` | Close session |
 | `s` | Session picker |
 | `l` | Previous session |
 | `c` | New window |
+| `<` / `>` | Move the current window left or right |
+| `\|` | Split side by side, new pane on the left, in the same folder |
+| `-` | Split top and bottom, in the same folder |
+| `W` | Size this window for the terminal you used last, instead of the largest |
 | `d` | Detach. Everything keeps running |
+| `t` | Scratch terminal in a popup. Press again to hide it; it keeps running |
+| `y` | Files in a popup ([yazi](#optional-tools)) |
+| `b` | Files beside the current pane ([yazi](#optional-tools)). Press again to close them |
+| `v` | Type a file name and open it in Vim ([vim](#optional-tools)) |
+| `g` | Type a Markdown file name and show it beside the current pane ([glow](#optional-tools)) |
+| `r` | Reload the tmux config |
+
+Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r`, `g`, `<`, `>` and `-` replace tmux's clock, redraw, (in newer tmux) window-move, window and pane menus, and delete-buffer keys. Windows and panes are numbered from 1.
+
+**Copy:** drag with the mouse to select text; letting go copies it to the clipboard of the terminal you type in, also over SSH.
 
 **Ctrl+\\** on its own opens a terminal below the current pane. Press it again to hide the terminal (whatever runs in it keeps running) and again to show it. Type `exit` in it to close it.
 
@@ -153,6 +168,18 @@ If a session is open in several terminals, it is sized for the largest, so openi
 - **Apple Terminal** can't do this; use Ctrl+B.
 
 Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
+
+### Optional tools
+
+A few keys open other programs. Install the ones you want on each machine where you use those keys. Without one, its key just says it is not installed.
+
+| Tool | Keys | macOS | Debian/Ubuntu |
+| --- | --- | --- | --- |
+| [yazi](https://github.com/sxyazi/yazi) (file manager) | Ctrl+B `y`, Ctrl+B `b` | `brew install yazi` | see [yazi's install page](https://yazi-rs.github.io/docs/installation) |
+| [glow](https://github.com/charmbracelet/glow) (shows Markdown) | Ctrl+B `g` | `brew install glow` | see [glow's install page](https://github.com/charmbracelet/glow#installation) |
+| vim (editor) | Ctrl+B `v` | preinstalled | `sudo apt install vim` |
+
+tmux looks for them on the PATH it was started with. `dev-session` and the login hook add Homebrew and `~/.local/bin`, so a tool installed there is found. A tool you install later is found the next time you press its key.
 
 ### iTerm2 setup
 
@@ -291,6 +318,7 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `~/.local/share/dev-session/` | One record per session |
 | `~/.config/tmux-session-manager/machines.json` | Your registered machines |
 | `~/.config/tmux-session-manager/local.tmux.conf` | Your own tmux tweaks for this machine |
+| `~/.config/tmux-session-manager/keys.txt` | The Ctrl+B `?` cheat sheet |
 | `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |
 
 ## Troubleshooting
@@ -310,6 +338,7 @@ Rarely needed: `dev-session adopt NAME [--claude|--grok]` registers a tmux sessi
 ```
 bin/dev-session            the CLI (one Python file, standard library only)
 config/tmux.conf           keys, menu and footer
+config/keys.txt            the Ctrl+B ? cheat sheet (a test checks it lists every key in tmux.conf)
 platform/restore_hook.py   launchd / systemd hook that restores sessions at login
 setup.sh                   installer
 tests/                     integration tests (CI on macOS and Linux)

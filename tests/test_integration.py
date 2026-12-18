@@ -2036,6 +2036,8 @@ class ToolKeys(Env):
         self.start()
         folder = self.tmp / 'my folder'; folder.mkdir()
         self.tmux('new-window', '-t', 'api:', '-c', str(folder))
+        # Its shell has to be running before tmux can see its folder.
+        wait_for(lambda: self.tmux('display-message', '-p', '-t', 'api:', '#{pane_current_path}').stdout.strip() == str(folder), what='shell in folder')
         def windows(): return self.tmux('list-windows', '-t', 'api:', '-F', '#I #{window_active}').stdout.split('\n')[:-1]
         self.assertEqual(windows(), ['1 0', '2 1'])                  # numbered from 1
         wid = self.tmux('display-message', '-p', '-t', 'api:', '#{window_id}').stdout.strip()

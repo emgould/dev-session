@@ -18,9 +18,10 @@
                                    hand a session (default: this one) to another agent, e.g. grok,
                                    with a transcript of the conversation; switching back resumes
                                    the first agent's own conversation
-  dev-session move NAME --to M [--folder DIR] [--yes]
-                                   close a Claude session and continue it on machine M (or local),
-                                   with its Git branch and uncommitted changes, but not ignored files
+  dev-session move NAME --to M [--folder DIR] [--with-code|--conversation-only] [--yes]
+                                   close an agent session and continue it on machine M (or local).
+                                   From a worktree: with its branch and uncommitted changes (not
+                                   ignored files), or only the conversation; else the conversation only
   dev-session machine add          find your other machines and pick one to add
   dev-session machine add NAME HOST [--run-as USER]
                                    set up SSH, install, and register a machine
@@ -33,7 +34,7 @@
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
+import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -236,6 +237,19 @@ class Agent:
         """argv, starting or resuming the interactive agent with prompt as the first message."""
         return [*argv, prompt]
 
+    # move: an agent whose saved conversations can be copied to another machine as they are sets
+    # copies_files and has the two methods below. Any other agent is moved with a transcript (turns),
+    # which it is given in a new conversation there, as switch-agent does.
+    copies_files = False
+
+    def files(self, cid):
+        """The saved copies of conversation cid, newest first (only if copies_files)."""
+        raise NotImplementedError
+
+    def files_folder(self, cwd):
+        """The folder the agent keeps the conversations of a session in cwd in (only if copies_files)."""
+        raise NotImplementedError
+
 
 def brief(text, width=100):
     """The first line of text, at most width characters."""
@@ -244,6 +258,13 @@ def brief(text, width=100):
 
 class Claude(Agent):
     name, label = 'claude', 'Claude Code'
+    copies_files = True                     # its conversations name no machine, only the folder (see files_folder)
+
+    def files(self, cid):
+        return claude_files(cid)
+
+    def files_folder(self, cwd):
+        return claude_project(cwd)
 
     def saved(self, cid):
         return any((H / '.claude/projects').glob('*/' + cid + '.jsonl'))
@@ -464,9 +485,10 @@ def add_worktree(cwd, w, what):
             raise SystemExit('%s exists and is not a worktree of %s' % (path, top))
     return path
 
-def open_session(n, a, fresh=None):
+def open_session(n, a, fresh=None, prompt=None):
     """Start, bring back, or just find session n. Returns when it is live.
-    fresh: the record for n if it has to be created (default: from the options)."""
+    fresh: the record for n if it has to be created (default: from the options).
+    prompt: the first message to an agent that is started."""
     v = load(n)
     wanted = wanted_agent(a)
     if v and wanted and v['agent'] != wanted:
@@ -482,6 +504,7 @@ def open_session(n, a, fresh=None):
     if v is None:
         v = fresh or new_record(n, a)
     argv = agent_argv(n, v); check_executable(argv)
+    if prompt and v['agent'] in AGENTS: argv = AGENTS[v['agent']].with_prompt(argv, prompt)
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
     run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))
     v['enabled'] = True; save(n, v)
@@ -594,6 +617,7 @@ def rename(old, new):
     print('Renamed %s to %s.' % (old, new))
 
 HANDOFF = 'dev-session switch-agent:'                     # starts the first message to the agent taken over by
+MOVE_HANDOFF = 'dev-session move:'                       # and to an agent that continues a session moved to its machine
 TRANSCRIPT_LIMIT = 150_000                              # characters; older turns are shortened above it
 SHORT_TURN = 600
 HANDOFF_START = float(os.environ.get('DEV_SESSION_HANDOFF_SECONDS', 3))   # an agent that runs this long has started
@@ -601,26 +625,27 @@ HANDOFF_START = float(os.environ.get('DEV_SESSION_HANDOFF_SECONDS', 3))   # an a
 def handed_turns(agent, cid):
     """The agent's turns of conversation cid, without the message dev-session started it with."""
     t = AGENTS[agent].turns(cid) or []
-    return [x for x in t if not (x['role'] == 'user' and x['text'].startswith(HANDOFF))]
+    return [x for x in t if not (x['role'] == 'user' and x['text'].startswith((HANDOFF, MOVE_HANDOFF)))]
 
 def render_turn(agent, t):
     who = {'user': 'You', 'assistant': AGENTS[agent].label, 'tools': AGENTS[agent].label + ', tools'}[t['role']]
     body = '\n'.join('- ' + x for x in t['text'].splitlines()) if t['role'] == 'tools' else t['text']
     return '### %s\n\n%s\n' % (who, body)
 
-def transcript(n, v, target, parts):
+def transcript(n, v, target, parts, how=None, files=None):
     """The Markdown handed to the target agent. parts: [(agent, cid, turns)], oldest first.
+    how: what dev-session did, files: what to know about the files, if not the switch-agent ones.
     Over TRANSCRIPT_LIMIT, recent turns stay whole and older ones are cut short, then left out."""
     cwd = v['cwd']
     branch = git('branch', '--show-current', cwd=cwd) if os.path.isdir(cwd) else None
     where = ('Git branch: %s' % branch) if branch else ('Git: detached HEAD' if git('rev-parse', 'HEAD', cwd=cwd) else 'Not a Git project')
     head = ['# The conversation so far in session %s' % n, '',
-            'dev-session handed this session over from %s to %s on %s.'
+            how or 'dev-session handed this session over from %s to %s on %s.'
             % (' and '.join(dict.fromkeys(AGENTS[a].label for a, _, _ in parts)) or 'another agent', AGENTS[target].label,
                time.strftime('%Y-%m-%d %H:%M')),
             '', '- Folder: %s' % cwd, '- %s' % where,
-            '- The files on disk are current. Read the ones you need before you act: this transcript only says '
-            'what was done, with one line per tool call and none of their output.', '']
+            '- %s Read the ones you need before you act: this transcript only says '
+            'what was done, with one line per tool call and none of their output.' % (files or 'The files on disk are current.'), '']
     items = []                                           # (part index, text, shortened text)
     for i, (agent, _, turns) in enumerate(parts):
         for t in turns:
@@ -824,16 +849,23 @@ def remote_command(m, argv):
         cmd = shlex.join(['sh', '-lc', 'exec "$HOME/.local/bin/dev-session" "$@"', 'dev-session', *argv])
     return as_user(m, cmd)
 
+SPOKE = 'This machine was installed by another machine; run machine/upgrade commands there'
+
 def source_dir():
     p = C / 'source'
     if not p.exists(): raise SystemExit('Installation source unknown; rerun setup.sh from the repository')
     return pathlib.Path(p.read_text().strip())
 
+def not_a_spoke():
+    """machine add and upgrade install from this machine's copy of the repository. A machine
+    installed by another one has no such copy: refuse before asking or saving anything."""
+    p = C / 'source'
+    if p.exists() and not (pathlib.Path(p.read_text().strip()) / '.git').exists(): raise SystemExit(SPOKE)
+
 def install_remote(name, m):
     """Copy the committed source to the machine and run its setup.sh."""
     src = source_dir()
-    if not (src / '.git').exists():
-        raise SystemExit('This machine was installed by another machine; run machine/upgrade commands there')
+    if not (src / '.git').exists(): raise SystemExit(SPOKE)
     if run('git', '-C', str(src), 'status', '--porcelain', capture=True).stdout.strip():
         print('Note: uncommitted changes in %s are not sent; only the committed HEAD is installed.' % src)
     archive = subprocess.run(['git', '-C', str(src), 'archive', '--format=tar', 'HEAD'], check=True, capture_output=True).stdout
@@ -954,14 +986,16 @@ def machine_add(name, host, run_as):
     valid(name)
     if name in ('local', 'all'): raise SystemExit('"%s" is reserved' % name)
     if not host or host.startswith('-'): raise SystemExit('Invalid host %r' % host)
+    source_dir()                                          # what it installs there; before anything is set up
     if not ssh_works(host):
         print('Key-based SSH to %s is not set up; setting it up now.' % host)
         if not list((H / '.ssh').glob('id_*.pub')):
             print('Creating an SSH key (you may set a passphrase).')
             (H / '.ssh').mkdir(mode=0o700, exist_ok=True)
             run('ssh-keygen', '-t', 'ed25519', '-f', str(H / '.ssh/id_ed25519'))
-        print('Copying your key to %s (enter its password once).' % host)
-        run('ssh-copy-id', host)
+        print('Copying your key to %s (enter its password once).' % host, flush=True)
+        if run('ssh-copy-id', host, check=False).returncode:
+            raise SystemExit('Could not copy your key to %s: check that `ssh %s` works.' % (host, host))
         if not ssh_works(host): raise SystemExit('SSH to %s still fails; check the host and try: ssh %s' % (host, host))
     m = dict(host=host)
     if run_as: m['run_as'] = run_as
@@ -1050,9 +1084,27 @@ def find_tailscale():
     for d in (v.get('Peer') or {}).values():
         dns, keys = names(d)
         if d.get('OS') not in ('linux', 'macOS') or d.get('ShareeNode') or dns.endswith('.mullvad.ts.net'): continue
-        host = dns if dns and magic else (d.get('TailscaleIPs') or [''])[0]
-        found.append(dict(host=host, user='', source='Tailscale', up=bool(d.get('Online')), keys=keys))
+        ip = next((x for x in d.get('TailscaleIPs') or [] if HOST_RE.fullmatch(x)), '')
+        found.append(dict(host=dns if dns and magic else ip, ip=ip, user='', source='Tailscale', up=bool(d.get('Online')), keys=keys))
+    # A name only works if this machine can look it up: not when it doesn't use Tailscale's DNS.
+    # Then its Tailscale address is used, which works without it.
+    names_ = [f['host'] for f in found if f['ip'] and f['host'] != f['ip']]
+    unknown = set(names_) - resolvable(names_)
+    for f in found:
+        if f['host'] in unknown: f['name'], f['host'] = f['host'], f['ip']
     return found, names(v.get('Self') or {})[1]
+
+def resolvable(hosts, seconds=3):
+    """The hosts this machine can look up, asking for all at once and waiting at most this long."""
+    def known(h):
+        try: return bool(socket.getaddrinfo(h, 22, proto=socket.IPPROTO_TCP))
+        except (OSError, UnicodeError): return False
+    if not hosts: return set()
+    ex = concurrent.futures.ThreadPoolExecutor(len(hosts))
+    jobs = {ex.submit(known, h): h for h in hosts}
+    done, _ = concurrent.futures.wait(jobs, seconds)
+    ex.shutdown(wait=False)                               # a lookup can't be stopped; one still asking counts as unknown
+    return {jobs[j] for j in done if j.result()}
 
 def find_bonjour():
     if sys.platform == 'darwin':
@@ -1111,11 +1163,13 @@ def machine_find(run_as):
             print('%s\n  found in: %s\n  %s' % (f['host'], ', '.join(f['sources']), s if s else
                   'to add it: dev-session machine add NAME %s' % host + (' --run-as ' + shlex.quote(run_as) if run_as else '')
                   + ('   (logs in as %s)' % f['user'] if USER_RE.fullmatch(f['user']) else '')))
+            if f.get('name'): print('  its Tailscale name %s does not resolve on this machine, so its Tailscale address is used' % f['name'])
         print('\nNAME is a short name of your choice' + (', USER the account to log in with' if any(not f['user'] for f in found) else '')
               + '. Any other address works too: dev-session machine add NAME USER@HOST')
         print('\n'.join(SSH_HINT)); return
     width = max([len(f['host']) for f in found] or [0])
-    options = [('%-*s  %s%s' % (width, f['host'], ', '.join(f['sources']), s and '  (%s)' % s), not s) for f, s in zip(found, state)]
+    options = [('%-*s  %s%s%s' % (width, f['host'], ', '.join(f['sources']), s and '  (%s)' % s,
+                                   '  (%s: name not found here)' % f['name'] if f.get('name') else ''), not s) for f, s in zip(found, state)]
     i = pick('Add which machine?' if found else 'No machines found.',
              [*options, ('Type an address', True), *((h, False) for h in SSH_HINT)])
     def ask(prompt, default, problem):
@@ -1208,8 +1262,7 @@ def cmd_doctor(snapshots_only):
 def cmd_upgrade(target):
     src = source_dir()
     if target in ('local', 'all'):
-        if not (src / '.git').exists():
-            raise SystemExit('This machine was installed by another machine; run upgrade there')
+        if not (src / '.git').exists(): raise SystemExit(SPOKE)
         run('git', '-C', str(src), 'pull', '--ff-only')
         run('bash', str(src / 'setup.sh'))
     m = machines()
@@ -1229,6 +1282,8 @@ EXAMPLES = {   # option: [(command, note)]
     '--set-root': [('dev-session --set-root ~/dev', '')],
     '--to': [('dev-session move api --to homeserver', ''),
              ('dev-session move api --to local', 'bring it to this machine')],
+    '--with-code': [('dev-session move api --to homeserver --with-code', 'a worktree there, with its branch and changes')],
+    '--conversation-only': [('dev-session move api --to homeserver --conversation-only', "in the project's main folder there, as it is")],
     '--run-as': [('dev-session machine add homeserver me@homeserver --run-as root', '')],
     '--id': [('dev-session set-id api --id CONVERSATION_ID', '')],
 }
@@ -1519,10 +1574,15 @@ def paste():
 # scripts may print too; after send's line comes the conversation.
 # The session's files and Git repository are only read on the machine it leaves. Its record goes last,
 # when it runs on the other machine, so until then it can always be continued where it was.
+# The code goes along only from a worktree, and only if asked (or without a terminal): a session in a
+# project's main folder continues in that folder on the other machine as it is there.
+# The conversation goes as the agent's own files if the agent has copies_files (Claude), else as a
+# transcript that a new conversation there is given (see the Agent class).
 MOVE_MARK = b'dev-session-move:'
 CANCELLED = D / '.move-cancelled'                      # the last move that was given up
 MOVED = D / '.moved'                                   # per folder a session moved away from: the code it was left with
 PACK = 'code.pack'                                     # the Git objects, sent with the conversation
+TURNS = 'turns.json'                                   # what was said, for an agent that is given a transcript
 UUID_RE = r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 
 class MoveLost(Exception):
@@ -1553,12 +1613,6 @@ def older_copy(size, sha, newer):
     if not newer or newer.stat().st_size < size: return False
     with newer.open('rb') as f: return digest(f, size) == sha
 
-def saved_copies(cid):
-    out = []
-    for p in claude_files(cid):
-        with p.open('rb') as f: out.append([p.stat().st_size, digest(f)])
-    return out
-
 def git_do(top, *args, env=None, **kw):
     """git for a move: no hooks, and an error ends the step."""
     r = subprocess.run(['git', '-C', str(top), '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.safecrlf=false',
@@ -1574,9 +1628,11 @@ def objects_env(top, objs):
     """Environment for git to put new objects in folder objs instead of the repository."""
     return dict(os.environ, GIT_OBJECT_DIRECTORY=str(objs), GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(str(git_path(top, 'objects')), ensure_ascii=False))
 
-def snapshot(top, objs=None):
+def snapshot(top, objs=None, changes=False):
     """The code in a worktree: its commit, and trees of what is staged and of all files Git doesn't ignore.
-    snap is a commit of it all, made like a stash. Changes nothing: new objects go to folder objs, or nowhere."""
+    snap is a commit of it all, made like a stash. Changes nothing: new objects go to folder objs, or nowhere.
+    changes: also list the changed files, as tracked (changes to files in the commit, and all that is
+    staged) and untracked."""
     with tempfile.TemporaryDirectory() as t:
         index, real = pathlib.Path(t, 'index'), git_path(top, 'index')
         if objs is None: objs = pathlib.Path(t, 'objects'); objs.mkdir()
@@ -1590,7 +1646,16 @@ def snapshot(top, objs=None):
         work = git_do(top, 'write-tree', env=env)
         i = git_do(top, 'commit-tree', staged, '-p', commit, '-m', 'dev-session move: staged', env=env)
         snap = git_do(top, 'commit-tree', work, '-p', commit, '-p', i, '-m', 'dev-session move: all files', env=env)
-        return dict(commit=commit, staged=staged, work=work, snap=snap, links=bool(before))
+        out = dict(commit=commit, staged=staged, work=work, snap=snap, links=bool(before))
+        if changes:
+            def diff(tree):
+                x = git_do(top, 'diff-tree', '-r', '-z', '--no-renames', '--name-status', commit, tree, env=env).split('\0')
+                return list(zip(x[0::2], x[1::2]))
+            staged_files = {f for _, f in diff(staged)}
+            work_files = diff(work)
+            out.update(tracked=sorted(staged_files | {f for st, f in work_files if st != 'A'}),
+                       untracked=sorted({f for st, f in work_files if st == 'A'} - staged_files))
+        return out
 
 def below_root(path):
     """path relative to the project folder, or None if it isn't in there."""
@@ -1599,17 +1664,27 @@ def below_root(path):
             if p.exists() and p.samefile(root_folder()): return str(path.relative_to(p))
     return None
 
-def code_state(top):
+def code_state(top, changes=False):
     """Branch and code of a worktree that can be moved."""
     where = '%s on %s' % (top, os.uname().nodename)
     for f in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'BISECT_LOG'):
         if git_path(top, f).exists(): raise SystemExit('A merge, rebase or bisect is not finished in %s. Finish or abort it first.' % where)
-    return dict(snapshot(top), branch=git('symbolic-ref', '-q', 'HEAD', cwd=top) or '')
+    return dict(snapshot(top, changes=changes), branch=git('symbolic-ref', '-q', 'HEAD', cwd=top) or '')
 
-def session_code(cwd):
-    """The Git worktree a session is in, or None."""
+def git_info(cwd):
+    """The Git project folder cwd is in, without its code: None if it isn't in one. linked: a worktree
+    made from the project's main folder, main: that folder below the project folder (None if elsewhere)."""
     top = git('rev-parse', '--show-toplevel', cwd=cwd)
     if not top: return None
+    own, common = (git('rev-parse', '--path-format=absolute', o, cwd=top) for o in ('--git-dir', '--git-common-dir'))
+    common = pathlib.Path(common)
+    dirty = git('--no-optional-locks', 'status', '--porcelain', cwd=top)
+    return dict(top=top, linked=os.path.realpath(own) != os.path.realpath(str(common)), branch=git('symbolic-ref', '-q', 'HEAD', cwd=top) or '',
+                commit=git('rev-parse', '-q', '--verify', 'HEAD', cwd=top), main=below_root(common.parent) if common.name == '.git' else None,
+                dirty=bool(dirty))
+
+def session_code(top):
+    """The code of the Git worktree top, to move it."""
     if not git('rev-parse', '-q', '--verify', 'HEAD', cwd=top): raise SystemExit('The Git project %s has no commits yet. Make one first.' % top)
     if git('rev-parse', '--is-shallow-repository', cwd=top) == 'true':
         raise SystemExit('%s is a shallow clone, without its full history. Run git fetch --unshallow in it first.' % top)
@@ -1626,93 +1701,190 @@ def moved_file(top):
 def left_code(s, cid):
     return {'cid': cid, **{k: s[k] for k in ('branch', 'commit', 'staged', 'work')}}
 
+def short_branch(ref):
+    return ref.replace('refs/heads/', '', 1) or 'no branch'
+
+def some(names, count=5):
+    """A few of names, for a message."""
+    return ', '.join(names[:count]) + (' and %d more' % (len(names) - count) if len(names) > count else '')
+
+def move_hint(q, *opts, folder=None):
+    """The move command, with these options: a line to show in a message."""
+    folder = q.get('folder_opt') if folder is None else folder
+    return '  ' + ' '.join([q['cmd'], *(['--folder', shlex.quote(folder)] if folder else []), *opts])
+
+def as_it_is(q):
+    return 'Or continue %s there as the folder is, without its code:\n%s' % (q['name'], move_hint(q, '--conversation-only'))
+
+def own_worktree(q, folder):
+    """The line that gives the session a worktree of its own there, if that is another folder."""
+    wt = '%s-wt-%s' % (q['code']['main'], q['name']) if q['code']['main'] else None
+    if not wt or (root_folder() / wt) == folder: return ''
+    return 'Or give %s a worktree of its own there:\n%s\n' % (q['name'], move_hint(q, folder=wt))
+
 def move_look(q, _):
     """Source: what is there to move?"""
     n, v = q['name'], load(q['name'])
     if not v and exists(n): raise SystemExit('%s was not started by dev-session, so its conversation is not known.' % n)
     if not v: raise SystemExit(no_session(n, [(k, None) for k in sorted({*local_names(), *records()})]))
     if v['agent'] == 'shell': raise SystemExit('%s is a plain terminal: it has no conversation to move. Start a new one there instead.' % n)
-    if v['agent'] != 'claude':
-        raise SystemExit('%s runs %s. Only Claude sessions can be moved: %s ties a conversation to the folder it was started in.'
-                         % (n, v['agent'].capitalize(), v['agent'].capitalize()))
+    if v['agent'] not in AGENTS: raise SystemExit('%s runs %s, which dev-session does not know.' % (n, v['agent']))
+    agent = AGENTS[v['agent']]
     cid, cwd = v.get('conversation_id') or '', pathlib.Path(v['cwd'])
-    if not re.fullmatch(UUID_RE, cid):
+    if not cid or (agent.copies_files and not re.fullmatch(UUID_RE, cid)):
         raise SystemExit('No conversation ID is recorded for %s; record it with: dev-session set-id %s --id ID' % (n, n))
     if not cwd.is_dir(): raise SystemExit('The folder of %s is gone: %s' % (n, cwd))
-    code = session_code(cwd)
-    top = pathlib.Path(code['top']) if code else cwd
+    saved = bool(agent.files(cid)) if agent.copies_files else agent.saved(cid)
+    if saved and not agent.copies_files and agent.turns(cid) is None:
+        raise SystemExit('The %s conversation of %s (%s) could not be read, so it can not be handed over.' % (agent.label, n, cid))
+    info = git_info(cwd)
+    top = pathlib.Path(info['top']) if info else cwd
+    code = error = None
+    if info and info['linked']:                                   # only a worktree can take its code along
+        try: code = session_code(info['top'])
+        except SystemExit as e: error = str(e)                    # matters only if the code goes
     return dict(cwd=str(cwd), rel=below_root(top), sub=os.path.relpath(os.path.realpath(cwd), os.path.realpath(top)), cid=cid,
-                live=exists(n), saved=bool(claude_files(cid)), code=code, changes=bool(code and has_changes(top, code)))
+                agent=agent.name, live=exists(n), saved=saved, git=info, state=info and folder_state(top), code=code, code_error=error,
+                changes=bool(code and has_changes(top, code)))
 
 def same_project(top, code):
     return any(git('cat-file', '-e', r + '^{commit}', cwd=top) is not None for r in code['roots'])
 
 def code_target(q, folder):
     """Target: where the code goes, and what is there now. Refuses if anything there could be lost."""
-    c, host = q['code'], os.uname().nodename
-    branch = c['branch'].replace('refs/heads/', '', 1) or 'no branch'
+    c, host, n = q['code'], os.uname().nodename, q['name']
+    branch = short_branch(c['branch'])
     if folder.is_dir() and any(folder.iterdir()):
         top = git('rev-parse', '--show-toplevel', cwd=folder)
         if not top or not folder.samefile(top) or not same_project(folder, c):
-            raise SystemExit('%s on %s is something else, not the same Git project. Add --folder DIR to use another folder.' % (folder, host))
+            raise SystemExit('%s on %s is something else: not a folder of the same Git project, so the code of %s can not go there.\n'
+                             'Choose another folder for it:\n%s' % (folder, host, n, move_hint(q, folder='DIR')))
         for k, v in records().items():
             if exists(k) and os.path.isdir(v['cwd']) and within(pathlib.Path(v['cwd']), folder):
-                raise SystemExit('Session %s is open in %s on %s. Close it first.' % (k, folder, host))
-        s = code_state(folder)
+                raise SystemExit('Session %s is open in %s on %s. Moving the code of %s there would change the files under it.\n'
+                                 '%s%s\nOr close %s first: dev-session stop %s%s'
+                                 % (k, folder, host, n, own_worktree(q, folder), as_it_is(q), k, k, q['on']))
+        s = code_state(folder, changes=True)
         if s['branch'] != c['branch']:
-            raise SystemExit('%s on %s is on %s, and this session on %s. Switch it first, or add --folder DIR.'
-                             % (folder, host, s['branch'].replace('refs/heads/', '', 1) or 'no branch', branch))
+            def on(ref): return 'branch ' + short_branch(ref) if ref else 'no branch'
+            raise SystemExit('%s on %s is on %s, and %s is on %s. Moving the code there would switch it to another branch.\n'
+                             'Switch it there first: git -C %s %s\n%s%s'
+                             % (folder, host, on(s['branch']), n, on(c['branch']), shlex.quote(str(folder)),
+                                'switch ' + shlex.quote(branch) if c['branch'] else 'switch --detach ' + c['commit'][:9],
+                                own_worktree(q, folder), as_it_is(q)))
         f = moved_file(folder)
         ours = f.exists() and json.loads(f.read_text()) == left_code(s, q['cid'])          # as this session left it
-        if not ours and has_changes(folder, s): raise SystemExit('There are uncommitted changes in %s on %s. Commit or remove them first.' % (folder, host))
-        return dict(new=False, repo=str(folder), head=s['commit'], ours=ours)
+        if not ours and s['tracked']:
+            raise SystemExit('There are uncommitted changes in %s on %s: %s. Moving the code of %s there would overwrite them.\n'
+                             'Commit or stash them there first: git -C %s stash\n%s'
+                             % (folder, host, some(s['tracked']), n, shlex.quote(str(folder)), as_it_is(q)))
+        # Files Git doesn't track stay. The source checks that none has the path of one it sends.
+        return dict(new=False, repo=str(folder), head=s['commit'], ours=ours, untracked=[] if ours else s['untracked'])
     if os.path.lexists(str(folder)) and not folder.is_dir(): raise SystemExit('%s on %s is not a folder.' % (folder, host))
     main = root_folder() / c['main'] if c['main'] else None
     if not main or not main.is_dir() or not git('rev-parse', '--show-toplevel', cwd=main) or not same_project(main, c):
-        raise SystemExit('The project is not on %s%s. Clone it there once; after that its worktrees are made for you.' % (host, ' (%s)' % main if main else ''))
+        raise SystemExit('The project is not on %s%s. Clone it there once; after that its worktrees are made for you.\n'
+                         'Or continue %s in another folder there, without its code:\n%s'
+                         % (host, ' (%s)' % main if main else '', n, move_hint(q, '--conversation-only', folder='DIR')))
     if c['branch']:
         path = None
         for x in git_do(main, 'worktree', 'list', '--porcelain').splitlines():
             if x.startswith('worktree '): path = x[9:]
             elif x == 'branch ' + c['branch'] and os.path.realpath(path) != os.path.realpath(folder):
-                raise SystemExit('Branch %s is already checked out on %s, in %s. Add --folder %s to use that.' % (branch, host, path, path))
-    return dict(new=True, repo=str(main), head=(c['branch'] and git('rev-parse', '-q', '--verify', c['branch'], cwd=main)) or None, ours=False)
+                raise SystemExit('Branch %s is already checked out on %s, in %s, and Git has a branch in one folder only. '
+                                 'Continue %s in that folder:\n%s' % (branch, host, path, n, move_hint(q, folder=below_root(pathlib.Path(path)) or path)))
+    return dict(new=True, repo=str(main), head=(c['branch'] and git('rev-parse', '-q', '--verify', c['branch'], cwd=main)) or None, ours=False, untracked=[])
 
 def move_folder(q):
     folder = pathlib.Path(q['folder']).expanduser()
     if not folder.is_absolute(): folder = root_folder() / folder
     if not q['code'] and not folder.is_dir():
-        raise SystemExit('Folder not found on %s: %s.%s It is not a Git project, so only the conversation is moved. Make the folder first, or add --folder DIR.'
-                         % (os.uname().nodename, folder, folder_hint(folder)))
+        why = ('Only the conversation moves, so the project has to be there: clone it there once, or choose another folder:'
+               if q.get('git') else 'It is not a Git project, so only the conversation moves. Make the folder there first, or choose another:')
+        raise SystemExit('Folder not found on %s: %s.%s %s\n%s' % (os.uname().nodename, folder, folder_hint(folder), why, move_hint(q, folder='DIR')))
     return folder
+
+def target_cwd(q, folder):
+    """The session's folder on the target. Without the code, a subfolder that isn't there is not made."""
+    if q['sub'] == '.' or not (q['code'] or (folder / q['sub']).is_dir()): return folder
+    return folder / q['sub']
+
+def folder_state(cwd):
+    """What a folder is on, to show: branch and commit."""
+    info = git_info(cwd)
+    if not info: return 'not a Git project'
+    if not info['commit']: return 'a Git project without commits'
+    return '%s (%s)%s' % ('branch ' + short_branch(info['branch']) if info['branch'] else 'no branch', info['commit'][:9],
+                          ', with uncommitted changes' if info['dirty'] else '')
 
 def move_check(q, _):
     """Target: can it go here? Changes nothing."""
-    n = q['name']
+    n, agent = q['name'], AGENTS[q['agent']]
     if load(n) or exists(n):
-        raise SystemExit('There is already a session named %s on %s%s.' % (n, os.uname().nodename, '' if exists(n) else ' (not running)'))
-    check_executable(['claude'])
-    folder = move_folder(q); claude_project(folder / q['sub'])
+        raise SystemExit('There is already a session named %s on %s%s. Remove that one there first (dev-session rm %s%s), '
+                         'or give it another name (dev-session rename %s NEW%s).'
+                         % (n, os.uname().nodename, '' if exists(n) else ' (not running)', n, q['on'], n, q['on']))
+    check_executable([agent.name])
+    folder = move_folder(q); cwd = target_cwd(q, folder)
+    if agent.copies_files: agent.files_folder(cwd)
     old = code_target(q, folder) if q['code'] else None
     have = git_do(old['repo'], 'for-each-ref', '--sort=-committerdate', '--count=300', '--format=%(objectname)', 'refs/heads', 'refs/remotes').split() if old else []
-    return dict(cwd=str(folder / q['sub'] if q['sub'] != '.' else folder), copies=saved_copies(q['cid']), old=old, have=have)
+    there = None
+    if not q['code']:                                             # it continues there as the folder is: say what that is
+        there = dict(state=folder_state(cwd), others=[k for k, v in records().items()
+                                                      if exists(k) and os.path.isdir(v['cwd']) and within(pathlib.Path(v['cwd']), folder)])
+    return dict(cwd=str(cwd), copies=saved_copies(agent, q['cid']) if agent.copies_files else [], old=old, have=have, there=there)
 
-def check_newer(top, commit, old):
+def saved_copies(agent, cid):
+    out = []
+    for p in agent.files(cid):
+        with p.open('rb') as f: out.append([p.stat().st_size, digest(f)])
+    return out
+
+def check_newer(q, top, commit, old):
     """Source: the commits on the target are all in the session's branch, or are what it left there itself."""
     if old['head'] and not old['ours'] and git('merge-base', '--is-ancestor', old['head'], commit, cwd=top) is None:
-        raise SystemExit('The branch on the other machine has commits that this one does not (%s). Bring them together first.' % old['head'][:9])
+        raise SystemExit('The branch on the other machine has commits that this one does not (%s). Moving the code there would lose them. '
+                         'Bring them together first.\n%s' % (old['head'][:9], as_it_is(q)))
+
+def parents(path):
+    return [str(p) for p in pathlib.PurePosixPath(path).parents if str(p) != '.']
+
+def in_the_way(untracked, files):
+    """The untracked files that have the path of one of files, or of a folder of one, or are in a folder that is one of files."""
+    folders = {p for f in files for p in parents(f)} | set(files)
+    return sorted(u for u in untracked if u in folders or any(p in files for p in parents(u)))
+
+def overwritten(folder, base, new):
+    """The files that tree new adds to tree base that are in folder already: Git doesn't track them there, and would overwrite them."""
+    files = set(filter(None, git_do(folder, 'ls-tree', '-r', '-z', '--name-only', base).split('\0')))
+    dirs = {p for f in files for p in parents(f)}
+    added = filter(None, git_do(folder, 'diff-tree', '-r', '-z', '--name-only', '--no-renames', '--diff-filter=A', base, new).split('\0'))
+    def there(x): return os.path.lexists(str(folder / x))
+    def blocks(p): return p not in files and there(p) and not os.path.isdir(str(folder / p))     # a file where a folder goes
+    return sorted(x for x in added if (there(x) and x not in dirs) or any(blocks(p) for p in parents(x)))
 
 def move_compare(q, _):
-    """Source: are the code and the copies of the conversation on the target older than these?"""
-    newest = next(iter(claude_files(q['cid'])), None)
-    if q['code']: check_newer(q['code']['top'], q['code']['commit'], q['old'])
+    """Source: are the code and the copies of the conversation on the target older than these?
+    Would the code overwrite files there?"""
+    agent = AGENTS[q['agent']]
+    newest = next(iter(agent.files(q['cid'])), None) if agent.copies_files else None
+    if q['code']:
+        check_newer(q, q['code']['top'], q['code']['commit'], q['old'])
+        if q['old']['untracked']:
+            files = git_do(q['code']['top'], 'ls-files', '-z', '-co', '--exclude-standard').split('\0')
+            clash = in_the_way(q['old']['untracked'], set(filter(None, files)))
+            if clash:
+                raise SystemExit('%s on the other machine has files that Git does not track there, with the same names as files %s brings: %s. '
+                                 'Moving the code there would overwrite them. Move them away there first.\n%s'
+                                 % (q['folder'], q['name'], some(clash), as_it_is(q)))
     return dict(older=all(older_copy(size, sha, newest) for size, sha in q['copies']))
 
 def conversation_open(cid):
     """An agent is running with this conversation. The tmux server doesn't count: its command line
     stays that of the first session it started."""
     out = subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout
-    return any(re.search(r'--(resume|session-id) ' + cid, x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
+    return any(re.search(r'--(resume|session-id) ' + re.escape(cid) + r'(\s|$)', x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
 
 def pack_code(q, to):
     """Write the Git objects the target doesn't have to file to. Returns the code they are for."""
@@ -1720,7 +1892,7 @@ def pack_code(q, to):
     with tempfile.TemporaryDirectory() as objs:
         now = dict(c, **code_state(top)); now.update(snapshot(top, objs))
         if now['branch'] != c['branch']: raise SystemExit('The branch in %s changed in the meantime.' % top)
-        check_newer(top, now['commit'], q['old'])
+        check_newer(q, top, now['commit'], q['old'])
         have = git_do(top, 'cat-file', '--batch-check=%(objectname) %(objecttype)', input='\n'.join(q['have']).encode() + b'\n').splitlines() if q['have'] else []
         revs = [now['snap'], *('^' + x.split()[0] for x in have if x.endswith(' commit'))]
         with open(to, 'wb') as f:
@@ -1728,29 +1900,43 @@ def pack_code(q, to):
                    input='\n'.join(revs).encode() + b'\n', stdout=f)
     return now
 
+def said(v):
+    """Everything said in session v, by every agent it ran, for a transcript: [(agent, cid, turns)], oldest first."""
+    parts = []
+    for s in v.get('segments', []):                              # before switch-agent handed it over
+        if s['end'] > s['start']: parts.append((s['agent'], s['id'], handed_turns(s['agent'], s['id'])[s['start']:s['end']]))
+    mine = handed_turns(v['agent'], v['conversation_id'])
+    return [*parts, (v['agent'], v['conversation_id'], mine[min(v.get('segment_start', 0), len(mine)):])]
+
 def move_send(q, _):
     """Source: close the session and send its code and conversation. The record stays, so the session can be continued here."""
-    n, cid = q['name'], q['cid']
+    n, cid, agent = q['name'], q['cid'], AGENTS[q['agent']]
     with Lock():
         v = load(n)
         if not v or v.get('conversation_id') != cid: raise SystemExit('%s changed in the meantime.' % n)
         if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
         arrange_tabs()
-    # Claude may still be writing its last lines.
+    # The agent may still be writing its last lines.
     deadline = time.monotonic() + 15
     while conversation_open(cid):
-        if time.monotonic() > deadline: raise SystemExit('Claude still has the conversation open.')
+        if time.monotonic() > deadline: raise SystemExit('%s still has the conversation open.' % agent.label)
         time.sleep(0.1)
     f, code = tempfile.TemporaryFile(), None
-    path = next(iter(claude_files(cid)), None)
     with tempfile.TemporaryDirectory() as t, tarfile.open(fileobj=f, mode='w:gz', compresslevel=1) as tar:
         if q['code']:
             code = pack_code(q, os.path.join(t, PACK))
             tar.add(os.path.join(t, PACK), PACK)
-        if path:
-            tar.add(path, cid + '.jsonl')
-            extra = path.with_suffix('')                          # subagents and long tool results, if any
-            if extra.is_dir(): tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
+        if agent.copies_files:
+            path = next(iter(agent.files(cid)), None)
+            if path:
+                tar.add(path, cid + '.jsonl')
+                extra = path.with_suffix('')                      # subagents and long tool results, if any
+                if extra.is_dir(): tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
+        else:
+            parts = said(v)
+            if agent.saved(cid) and agent.turns(cid) is None: raise SystemExit('The %s conversation could not be read.' % agent.label)
+            write_private(pathlib.Path(t, TURNS), json.dumps(parts))
+            tar.add(os.path.join(t, TURNS), TURNS)
     size = f.tell(); f.seek(0); sha = digest(f); f.seek(0)
     return dict(size=size, sha=sha, code=code), f
 
@@ -1760,17 +1946,20 @@ def move_resume(q, _):
         v = load(q['name'])
         if not v or v.get('conversation_id') != q['cid']: raise SystemExit('%s changed in the meantime.' % q['name'])
         if not exists(q['name']):
-            if conversation_open(q['cid']): raise SystemExit('Claude still has the conversation open.')
+            if conversation_open(q['cid']): raise SystemExit('%s still has the conversation open.' % AGENTS[q['agent']].label)
             open_session(q['name'], argparse.Namespace(terminal=False))
     return {}
 
-def unpack(f, cid, to):
-    """Unpack a conversation into folder to: only its own files, readable only by this account. Returns their relative paths."""
+def unpack(f, cid, to, copies):
+    """Unpack what was sent into folder to: only the files a move sends, readable only by this account. Returns their relative paths.
+    copies: the agent's own files of conversation cid, else a transcript."""
     files = []
     with tarfile.open(fileobj=f, mode='r:gz') as tar:
         for i in tar:
             parts = i.name.split('/')
-            if not ((i.name in (cid + '.jsonl', PACK) and i.isfile()) or (parts[0] == cid and '..' not in parts and (i.isfile() or i.isdir()))):
+            own = (i.name == cid + '.jsonl' and i.isfile()) or (parts[0] == cid and '..' not in parts and (i.isfile() or i.isdir())) if copies \
+                else i.name == TURNS and i.isfile()
+            if not (own or (i.name == PACK and i.isfile())):
                 raise SystemExit('Unexpected file in the conversation: %r' % i.name)
             if i.isdir(): continue
             p = to / i.name
@@ -1820,22 +2009,26 @@ def put_code(q, folder, pack, undo):
         git_do(repo, 'worktree', 'add', '-q', '-f', '--no-checkout', *([] if branch else ['--detach']), str(folder), branch.replace('refs/heads/', '', 1) or c['commit'])
         git_do(folder, 'read-tree', '--reset', '-u', c['work'])
     else:
-        # What is here now, as objects: to go back to, and to keep if it is more than old commits.
-        was, index = snapshot(folder, git_path(folder, 'objects')), git_path(folder, 'index')
+        index = git_path(folder, 'index')
         if old['ours']:
+            # What is here now, as objects: to go back to, and to keep if it is more than old commits.
+            here = snapshot(folder, git_path(folder, 'objects')); was = here['work']
             keep = 'refs/dev-session/before-move/' + q['name']
-            ref(folder, keep, was['snap'], git('rev-parse', '-q', '--verify', keep, cwd=folder))
+            ref(folder, keep, here['snap'], git('rev-parse', '-q', '--verify', keep, cwd=folder))
+        else:
+            was = git_do(folder, 'rev-parse', head + '^{tree}')   # no tracked file is changed here; untracked ones stay as they are
         saved = index.read_bytes()
         undo.append(lambda: index.write_bytes(saved))
-        added = git_do(folder, 'diff-tree', '-r', '-z', '--name-only', '--no-renames', '--diff-filter=A', was['work'], c['work']).split('\0')
-        for x in filter(None, added):
-            if os.path.lexists(str(folder / x)): raise SystemExit('%s on %s is ignored by Git there and would be overwritten. Move it away first.' % (folder / x, os.uname().nodename))
-        git_do(folder, 'read-tree', was['work'])
+        clash = overwritten(folder, was, c['work'])
+        if clash:
+            raise SystemExit('These files in %s on %s are not tracked by Git there and would be overwritten: %s. Move them away first.'
+                             % (folder, os.uname().nodename, some(clash)))
+        git_do(folder, 'read-tree', was)
         subprocess.run(['git', '-C', str(folder), 'update-index', '-q', '--refresh'], capture_output=True)
         def back():
-            git_do(folder, 'read-tree', c['work']); git_do(folder, 'read-tree', '--reset', '-u', was['work'])
+            git_do(folder, 'read-tree', c['work']); git_do(folder, 'read-tree', '--reset', '-u', was)
         undo.append(back)
-        git_do(folder, 'read-tree', '-m', '-u', was['work'], c['work'])
+        git_do(folder, 'read-tree', '-m', '-u', was, c['work'])
         ref(folder, branch or 'HEAD', c['commit'], head)
     git_do(folder, 'update-index', '--refresh')                   # fails if a file is not as it was sent
     git_do(folder, 'read-tree', c['staged'])
@@ -1844,7 +2037,7 @@ def put_code(q, folder, pack, undo):
 
 def move_receive(q, stdin):
     """Target: save the code and the conversation and start the session. If anything fails, all of it is taken back."""
-    n, cid = q['name'], q['cid']
+    n, cid, agent = q['name'], q['cid'], AGENTS[q['agent']]
     f = tempfile.TemporaryFile()
     shutil.copyfileobj(stdin, f)                                  # before the lock: the connection can be slow
     size = f.tell(); f.seek(0)
@@ -1853,45 +2046,66 @@ def move_receive(q, stdin):
     with Lock():
         if CANCELLED.exists() and CANCELLED.read_text() == q['token']: raise SystemExit('The move was given up.')
         move_check(q, None)                                       # it may have changed while asking
-        folder = move_folder(q); cwd = folder / q['sub'] if q['sub'] != '.' else folder
-        project, undo, failed = claude_project(cwd), [], []
-        made = private_folders(project)
+        folder = move_folder(q); cwd = target_cwd(q, folder)
+        undo, failed, made = [], [], []
         def drop_folders(paths):
             for p in reversed(paths):
                 try: p.rmdir()
                 except OSError: pass
-        undo.append(lambda: drop_folders(made))
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix='.dev-session-', dir=str(project)))
+        if agent.copies_files:
+            project = agent.files_folder(cwd)
+            made = private_folders(project)
+            undo.append(lambda: drop_folders(made))
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix='.dev-session-', dir=str(project)))
+        else:
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix='dev-session-move-'))
         undo.append(lambda: shutil.rmtree(str(tmp), ignore_errors=True))
         try:
-            files = [x for x in unpack(f, cid, tmp) if x != PACK]
+            files = [x for x in unpack(f, cid, tmp, agent.copies_files) if x not in (PACK, TURNS)]
             main = cid + '.jsonl'
-            if files and not all(older_copy(s, sha, tmp / main) for s, sha in saved_copies(cid)):
+            if agent.copies_files and files and not all(older_copy(s, sha, tmp / main) for s, sha in saved_copies(agent, cid)):
                 raise SystemExit('A different copy of this conversation is already on %s.' % os.uname().nodename)
             old = put_code(q, folder, tmp / PACK, undo) if q['code'] else None
             below = private_folders(cwd, 0o777)                   # a subfolder with only ignored files did not come along
             undo.append(lambda: drop_folders(below))
-            for name in sorted(files, key=lambda x: x == main):                      # the conversation itself last
-                to = project / name
-                made += private_folders(to.parent)
-                if to.exists():
-                    if name == main:
-                        os.link(str(to), str(tmp / 'old')); undo.append(lambda to=to: (tmp / 'old').replace(to))
-                else: undo.append(lambda to=to: to.unlink())
-                (tmp / name).replace(to)
-            v = dict(fresh_record('claude', cwd), conversation_id=cid, move=q['token'])
+            prompt = None
+            if agent.copies_files:
+                for name in sorted(files, key=lambda x: x == main):                  # the conversation itself last
+                    to = project / name
+                    made += private_folders(to.parent)
+                    if to.exists():
+                        if name == main:
+                            os.link(str(to), str(tmp / 'old')); undo.append(lambda to=to: (tmp / 'old').replace(to))
+                    else: undo.append(lambda to=to: to.unlink())
+                    (tmp / name).replace(to)
+                v = dict(fresh_record(agent.name, cwd), conversation_id=cid, move=q['token'])
+            else:
+                # A new conversation, given a transcript of the old one, as switch-agent does.
+                v = dict(fresh_record(agent.name, cwd), move=q['token'])
+                parts = [tuple(x) for x in json.loads((tmp / TURNS).read_text())]
+                if any(turns for _, _, turns in parts):
+                    path = D / 'handoffs' / ('%s-%s-moved.md' % (n, time.strftime('%Y%m%d-%H%M%S')))
+                    undo.append(lambda: path.unlink(missing_ok=True))
+                    write_private(path, transcript(n, v, agent.name, parts, how='dev-session moved this session from %s to %s (%s) on %s.'
+                                                   % (q['from'], os.uname().nodename, folder_state(cwd), time.strftime('%Y-%m-%d %H:%M')),
+                                                   files=None if q['code'] else 'Its code was not moved: the files here can differ from '
+                                                   'the ones the conversation is about.'))
+                    prompt = ('%s you are continuing session %s, which was moved to this machine from %s. The conversation so far is in %s. '
+                              'Read all of it, then the files you need. Reply with a short summary of where things stand, and wait for my '
+                              'next instruction.' % (MOVE_HANDOFF, n, q['from'], path))
+            new = v['conversation_id']
             def close():
                 if (load(n) or {}).get('move') == q['token']: record(n).unlink()
                 if exists(n): tmux_ok('kill-session', '-t', '=' + n)
                 deadline = time.monotonic() + 15
-                while conversation_open(cid) and time.monotonic() < deadline: time.sleep(0.1)
+                while conversation_open(new) and time.monotonic() < deadline: time.sleep(0.1)
                 arrange_tabs()
             undo.append(close)
-            open_session(n, argparse.Namespace(terminal=False), v)
-            # Claude exits soon if it can't continue the conversation, and its tab goes with it.
+            open_session(n, argparse.Namespace(terminal=False), v, prompt)
+            # An agent exits soon if it can't continue the conversation, and its tab goes with it.
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
-                if not exists(n): raise SystemExit('Claude stopped right after it was started on %s.' % os.uname().nodename)
+                if not exists(n): raise SystemExit('%s stopped right after it was started on %s.' % (agent.label, os.uname().nodename))
                 time.sleep(0.1)
         except BaseException as e:
             for x in reversed(undo):
@@ -1964,6 +2178,33 @@ def move_call(where, m, step, q, body=None, timeout=None):
     if code == 2: raise MoveLost('dev-session on %s is too old to move sessions. Run: dev-session upgrade --machine %s' % (where, where if m else 'local'))
     raise MoveLost('Could not reach %s%s' % (where, ': ' + why[-1] if why else '.') if m else 'dev-session failed here%s' % (': ' + why[-1] if why else '.'))
 
+CODE_CHOICE = """{n} is in a Git worktree of {main}, on {branch}. On {there}, continue it
+  1) in {main}, as that folder is there: only the conversation moves
+  2) in {folder}, with {branch}, its commits and uncommitted changes
+Choose 1 or 2: """
+
+def choose_code(n, a, look, there):
+    """With the code (a worktree there) or without (the project's main folder there, as it is)?
+    Only a session in a worktree has the choice. Returns True to move the code."""
+    info = look['git']
+    if not (info and info['linked']):
+        if a.with_code:
+            raise SystemExit('%s is in %s, not in a worktree, so only its conversation moves: it continues in that folder on %s '
+                             'as it is there. Leave out --with-code.' % (n, (info or {}).get('top') or look['cwd'], there))
+        return False
+    if a.with_code or a.conversation_only: return a.with_code
+    if a.yes or not sys.stdin.isatty():
+        print('%s is in a Git worktree, so its code moves too. To continue it in %s on %s as that folder is, without the code, '
+              'add --conversation-only.' % (n, info['main'] or "the project's main folder", there))
+        return True
+    branch = 'branch ' + short_branch(info['branch']) if info['branch'] else 'no branch'
+    question = CODE_CHOICE.format(n=n, main=info['main'] or "the project's main folder", branch=branch, there=there, folder=a.folder or look['rel'] or 'its folder')
+    while True:
+        try: answer = input(question).strip()
+        except (EOFError, KeyboardInterrupt): print(); raise SystemExit('Not moved.') from None
+        if answer in ('1', '2'): return answer == '2'
+        question = 'Type 1 or 2: '
+
 def move(n, a):
     ms = machines()
     def machine(k): return None if k == 'local' else machine_named(k, ms)
@@ -1988,25 +2229,42 @@ def move(n, a):
     here, there = ('this machine' if k == 'local' else k for k in (src, a.to))
 
     # Everything that can be checked is checked before the session is closed.
-    q = dict(name=n, token=uuid.uuid4().hex)
+    cmd = 'dev-session move %s --to %s%s' % (n, a.to, '' if a.machine is None else ' --machine ' + a.machine)
+    q = dict(name=n, token=uuid.uuid4().hex, cmd=cmd, folder_opt=a.folder, to=a.to, on='' if a.to == 'local' else ' --machine ' + a.to,
+             **{'from': os.uname().nodename if src == 'local' else src})
     try:
         look, _ = move_call(here, source, 'look', q, timeout=300)
-        q.update(cid=look['cid'], folder=a.folder or look['rel'], sub=look['sub'], code=look['code'])
+        agent, info = AGENTS[look['agent']], look['git']
+        with_code = choose_code(n, a, look, there)
+        if with_code and look['code_error']: raise SystemExit(look['code_error'])
+        folder = a.folder or (look['rel'] if with_code or not (info and info['linked']) else info['main'])
+        q.update(cid=look['cid'], agent=look['agent'], folder=folder, sub=look['sub'], code=look['code'] if with_code else None, git=bool(info))
         if q['folder'] is None:
-            raise SystemExit("%s is in %s, outside the project folder. Say where it goes on %s with --folder DIR." % (n, look['cwd'], there))
+            raise SystemExit("%s is in %s, outside the project folder, so it isn't known where it goes on %s. Say where:\n%s"
+                             % (n, info['top'] if info and not with_code and info['linked'] else look['cwd'], there, move_hint(q, folder='DIR')))
         check, _ = move_call(there, target, 'check', q, timeout=300)
         q.update(old=check['old'], have=check['have'])
         if not move_call(here, source, 'compare', dict(q, copies=check['copies']), timeout=300)[0]['older']:
             raise SystemExit('%s already has a different copy of this conversation, so it was not moved.' % there)
     except MoveLost as e: raise SystemExit('%s\nNothing was moved.' % e) from None
-    print('Move %s\n  from %s: %s\n  to   %s: %s%s' % (n, here, look['cwd'], there, check['cwd'], ' (new worktree)' if check['old'] and check['old']['new'] else ''))
-    c = look['code']
+    print('Move %s (%s)\n  from %s: %s\n  to   %s: %s%s' % (n, agent.label, here, look['cwd'], there, check['cwd'],
+                                                       ' (new worktree)' if check['old'] and check['old']['new'] else ''))
+    c = q['code']
     if c:
-        print('  code %s at %s%s' % (c['branch'].replace('refs/heads/', '', 1) or 'no branch', c['commit'][:9], ', with uncommitted changes' if look['changes'] else ''))
+        print('  code %s at %s%s' % (short_branch(c['branch']), c['commit'][:9], ', with uncommitted changes' if look['changes'] else ''))
         print('Note: files that Git ignores (.env, node_modules, build output) are not moved.')
+        if check['old']['untracked']: print('Note: files there that Git does not track stay as they are.')
         if c['links']: print('Note: the contents of submodules are not moved.')
+    elif info:
+        print('  code is NOT moved: %s continues in that folder on %s as it is there.' % (n, there))
+        print('    here:  %s\n    there: %s' % (look['state'], check['there']['state']))
+        if info['dirty']: print('Note: the uncommitted changes here stay here.')
     else: print('Note: the folder is not a Git project, so only the conversation is moved, not the files.')
-    if not look['saved']: print('Note: no saved conversation was found, so Claude starts a new one there.')
+    for k in (check['there'] or {}).get('others', []): print('Note: %s is also working in %s on %s.' % (k, check['cwd'], there))
+    if not look['saved']: print('Note: no saved conversation was found, so %s starts a new one there.' % agent.label)
+    elif not agent.copies_files:
+        print('Note: %s gets a transcript of the conversation, not its internal state: it continues in a new %s conversation '
+              'there, which starts by reading the transcript.' % (agent.label, agent.label))
     sys.stdout.flush()
     if not a.yes:
         try: answer = input('Move it? %s[y/N] ' % ('It is open and will be closed. ' if look['live'] else ''))
@@ -2259,6 +2517,11 @@ def main():
                    'runs; a new session asks)')
     p.add_argument('--yes', action='store_true', help='do not ask for confirmation')
     p.add_argument('--to', metavar='M', help='move: the machine to continue the session on (local is this one)')
+    code = p.add_mutually_exclusive_group()
+    code.add_argument('--with-code', action='store_true', help='move a session in a worktree with its code: its branch, commits '
+                      'and uncommitted changes, in a worktree there (the default without a terminal or with --yes)')
+    code.add_argument('--conversation-only', action='store_true', help="move a session in a worktree without its code: it continues "
+                      "in the project's main folder there, as that folder is")
     p.add_argument('--run-as', metavar='USER', help='machine add: account that owns the sessions')
     p.add_argument('--set-root', metavar='DIR', help="set the machine's project folder (this one, or --machine M)")
     # Hidden: plumbing and rare cases.
@@ -2289,11 +2552,14 @@ def main():
         move_step(args[0]); return
     if cmd == 'move':
         if len(args) != 1 or not a.to: p.error('move needs a session name and --to: dev-session move NAME --to MACHINE')
-        if wanted_agent(a) or a.wt is not None: p.error('move keeps the agent and makes no worktree; use it with --to, --folder, --machine and --yes only')
+        if wanted_agent(a) or a.wt is not None:
+            p.error('move keeps the agent and makes no worktree; use it with --to, --folder, --machine, --with-code, --conversation-only and --yes only')
         valid(args[0]); move(args[0], a); return
     if a.to: p.error('--to is only for move: dev-session move NAME --to MACHINE')
+    if a.with_code or a.conversation_only: p.error('--with-code and --conversation-only are only for move: dev-session move NAME --to MACHINE --with-code')
     if cmd == 'machine':
         what = args[0] if args else ''
+        if what == 'add': not_a_spoke()
         if args == ['list']:
             machine_list(); return
         if what == 'add' and len(args) == 3:
@@ -2309,7 +2575,7 @@ def main():
                  if what else 'machine needs add or list.')
                 + ' Use: dev-session machine add [NAME HOST] [--run-as USER] | dev-session machine list')
     if cmd == 'upgrade':
-        cmd_upgrade(a.machine or 'local'); return
+        not_a_spoke(); cmd_upgrade(a.machine or 'local'); return
     if cmd == 'list' and a.machine in (None, 'local'):
         cmd_list(a.json); return
 

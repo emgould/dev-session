@@ -61,6 +61,19 @@ STUBS = {
     'launchctl': LOG,
     'crontab': '#!/usr/bin/env bash\nexit 0\n',
 }
+# Python started by a test: Tailscale names (*.ts.net) are looked up here, never on the network.
+# They resolve, unless listed in the file unresolved in the logs folder.
+SITECUSTOMIZE = r'''
+import os, socket
+_real = socket.getaddrinfo
+def _getaddrinfo(host, *args, **kw):
+    if isinstance(host, str) and host.rstrip('.').endswith('.ts.net'):
+        f = os.path.join(os.environ.get('STUB_LOG', ''), 'unresolved')
+        if os.path.exists(f) and host.rstrip('.') in open(f).read().split(): raise socket.gaierror(socket.EAI_NONAME, 'not known')
+        return _real('127.0.0.1', *args, **kw)
+    return _real(host, *args, **kw)
+socket.getaddrinfo = _getaddrinfo
+'''
 
 
 def wait_for(cond, timeout=10.0, what='condition'):
@@ -90,11 +103,12 @@ class Env(unittest.TestCase):
             p = stubs / name
             p.write_text(body)
             p.chmod(0o755)
+        (self.tmp / 'py').mkdir(); (self.tmp / 'py/sitecustomize.py').write_text(SITECUSTOMIZE)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_'))}
         env.update(HOME=str(self.home), TMUX_TMPDIR=str(self.sock),
                    REMOTE_HOME=str(self.rhome), REMOTE_TMUX_TMPDIR=str(self.rsock),
-                   STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''),
+                   STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''), PYTHONPATH=str(self.tmp / 'py'),
                    SHELL='/bin/sh', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
                    GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid', GIT_CONFIG_NOSYSTEM='1')
         self.env = env
@@ -831,6 +845,14 @@ class Machines(Env):
         self.assertTrue((self.home / '.ssh/id_ed25519.pub').exists())
         self.assertEqual(self.log('ssh-copy-id'), [['user@box']])
 
+    def test_add_says_so_when_the_key_can_not_be_copied(self):
+        _, _, exe = self.install()
+        (self.tmp / 'stubs/ssh-copy-id').write_text(LOG + 'echo "ssh: connect to host box port 22: Connection refused" >&2; exit 1\n')
+        r = self.ds('machine', 'add', 'box', 'user@box', exe=exe, env=dict(self.env, SSH_NEEDS_KEY='1'), ok=False)
+        self.assertIn('Could not copy your key to user@box: check that `ssh user@box` works.', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse((self.home / '.config/tmux-session-manager/machines.json').exists())
+
     def test_add_with_run_as_uses_sudo(self):
         _, _, exe = self.install()
         self.ds('machine', 'add', 'box', 'user@box', '--run-as', 'root', exe=exe)
@@ -889,9 +911,9 @@ class MachineHelpers(Env):
         (cfg / 'machines.json').write_text(json.dumps(
             {k: {'host': h, 'executable': str(wrapper)} for k, h in hosts.items()}))
 
-    def start_tty(self, *args):
+    def start_tty(self, *args, env=None, exe=None):
         master, slave = pty.openpty()
-        p = subprocess.Popen([sys.executable, str(BIN), *args], env=dict(self.env, TERM='xterm'),
+        p = subprocess.Popen([sys.executable, str(exe or BIN), *args], env=dict(env or self.env, TERM='xterm'),
                              stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
         out = []
@@ -992,6 +1014,41 @@ class MachineDiscovery(MachineHelpers):
     def test_nothing_found_says_how_to_turn_on_ssh(self):
         out = self.ds('machine', 'add').stdout
         for text in ('No machines found', 'Remote Login', 'openssh-server', 'machine add NAME USER@HOST'): self.assertIn(text, out)
+
+    def test_tailscale_name_that_does_not_resolve_here_uses_its_address(self):
+        self.tailscale(('nas', 'linux', True, '100.64.0.2'), ('mini', 'macOS', True, '100.64.0.5'))
+        (self.logs / 'unresolved').write_text('nas.example.ts.net\n')
+        found = self.listing()
+        self.assertEqual(set(found), {'100.64.0.2', 'mini.example.ts.net'})
+        self.assertEqual(found['100.64.0.2'][1], 'to add it: dev-session machine add NAME USER@100.64.0.2')
+        self.assertIn('Tailscale name nas.example.ts.net does not resolve on this machine', found['100.64.0.2'][2])
+        self.assertEqual(found['mini.example.ts.net'][1], 'to add it: dev-session machine add NAME USER@mini.example.ts.net')
+
+    def test_pick_a_tailscale_machine_by_its_address(self):
+        self.tailscale(('nas', 'linux', True, '100.64.0.2'))
+        (self.logs / 'unresolved').write_text('nas.example.ts.net\n')
+        _p, screen = self.add(('Type an address', []), ('nas.example.ts.net: name not found here', [self.ENTER]),
+                              ('Username on 100.64.0.2', ['root\r']), ('Short name for it [machine]', ['nas\r']))
+        wait_for(lambda: 'Machine nas ready' in screen(), timeout=60, what='added')
+        self.assertEqual(self.registered(), {'nas': {'host': 'root@100.64.0.2'}})
+
+    def test_machine_installed_by_another_refuses_before_anything(self):
+        _, _, exe = self.install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=exe)
+        renv, rexe = dict(self.env, HOME=str(self.rhome), TMUX_TMPDIR=str(self.rsock)), self.rhome / '.local/bin/dev-session'
+        ssh, saved = len(self.log('ssh')), self.rhome / '.config/tmux-session-manager/machines.json'
+        for args in (('machine', 'add', 'x', 'user@other'), ('machine', 'add', 'x', 'user@other', '--run-as', 'root'),
+                     ('machine', 'add'), ('upgrade', '--machine', 'all'), ('upgrade', '--machine', 'box'), ('upgrade',)):
+            with self.subTest(args):
+                r = self.ds(*args, exe=rexe, env=renv, ok=False)
+                self.assertEqual(r.stderr.strip(), 'This machine was installed by another machine; run machine/upgrade commands there')
+                self.assertEqual(r.stdout, '')
+        p, _, screen = self.start_tty('machine', 'add', env=renv, exe=rexe)     # in a terminal: before it looks or asks
+        self.assertNotEqual(p.wait(timeout=30), 0)
+        wait_for(lambda: 'installed by another machine' in screen(), what='message')
+        self.assertNotIn('Looking for machines', screen())
+        self.assertEqual(len(self.log('ssh')), ssh); self.assertFalse(saved.exists())
+        self.assertEqual(self.log('ssh-copy-id'), [])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'dns-sd is the macOS tool')
     def test_dns_sd_is_always_ended(self):
@@ -1571,19 +1628,55 @@ class Move(MachineHelpers):
         cid = self.start()
         self.ds('api', '--terminal', '--detach', '--machine', 'box')
         r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False); self.assertIn('already a session named api', r.stderr)
+        self.assertIn('dev-session rm api --machine box', r.stderr); self.assertIn('dev-session rename api NEW --machine box', r.stderr)
         self.assertIn('api', self.live('local')); self.assertEqual(self.rec('box')['agent'], 'shell')
         (self.tmp / 'stubs/claude').rename(self.tmp / 'claude-away')
         path = os.pathsep.join(d for d in self.env['PATH'].split(os.pathsep) if not os.path.exists(os.path.join(d, 'claude')))
         r = self.ds('move', 'api', '--to', 'second', '--yes', ok=False, env=dict(self.env, PATH=path))
         self.assertIn('Executable not found: claude', r.stderr); self.assert_not_moved(cid, r, dst='second')
 
-    def test_only_claude_sessions_that_exist(self):
-        self.ds('term', '--terminal', '--detach'); self.ds('g', '--grok', '--detach'); self.tmux('new-session', '-d', '-s', 'plain')
-        for name, text in (('term', 'plain terminal'), ('g', 'Only Claude sessions'), ('plain', 'not started by dev-session'), ('nothing', 'No session named nothing')):
+    def test_only_agent_sessions_that_exist(self):
+        self.ds('term', '--terminal', '--detach'); self.tmux('new-session', '-d', '-s', 'plain')
+        for name, text in (('term', 'plain terminal'), ('plain', 'not started by dev-session'), ('nothing', 'No session named nothing')):
             with self.subTest(name):
                 r = self.ds('move', name, '--to', 'box', '--yes', ok=False)
                 self.assertNotEqual(r.returncode, 0); self.assertIn(text, r.stderr)
-        self.assertEqual(self.sessions(), {'term', 'g', 'plain'}); self.assertEqual(self.live('box'), set())
+        self.assertEqual(self.sessions(), {'term', 'plain'}); self.assertEqual(self.live('box'), set())
+        r = self.ds('move', 'term', '--to', 'box', '--yes', '--with-code', '--conversation-only', ok=False)
+        self.assertIn('not allowed with argument', r.stderr)
+        self.assertIn('only for move', self.ds('term', '--with-code', ok=False).stderr)
+
+    def grok_files(self):
+        g = self.home / '.grok'
+        return {str(p): p.read_bytes() for p in g.rglob('*') if p.is_file()}
+
+    def test_grok_continues_in_a_new_conversation_with_a_transcript(self):
+        for k in ('local', 'box'): (self.homes[k][2] / 'api').mkdir()
+        self.ds('api', '--grok', '--folder', 'api', '--detach'); self.wait_log('grok', 1)
+        gid = self.rec('local')['conversation_id']
+        store = self.home / '.grok/agent-host/sessions' / gid; store.mkdir(parents=True); (store / 'state.json').write_text('{}')
+        (self.logs / ('grok-export-%s.md' % gid)).write_text('## User\n\nRemember PELICAN.\n\n## Tools\n\n- Bash: ls\n\n## Assistant\n\nNoted PELICAN.\n')
+        grok = self.grok_files()
+        r = self.ds('move', 'api', '--to', 'box', ok=False)                       # what it would do
+        self.assertIn('Move api (Grok)', r.stdout); self.assertIn('Not moved', r.stderr)
+        self.assertIn('Grok gets a transcript of the conversation, not its internal state', r.stdout)
+        self.assertEqual(self.live('local'), {'api'})
+        self.assertIn('Moved api to box', self.ds('move', 'api', '--to', 'box', '--yes').stdout)
+        self.assertEqual(self.live('box'), {'api'}); self.assertEqual(self.live('local'), set()); self.assertIsNone(self.rec('local'))
+        v = self.rec('box'); new = v['conversation_id']; uuid.UUID(new)
+        self.assertEqual((v['agent'], v['cwd'], v['enabled']), ('grok', str(self.rhome / 'dev/api'), True)); self.assertNotEqual(new, gid)
+        argv = [c for c in self.log('grok') if c[:1] != ['export']][-1]
+        self.assertEqual(argv[:2], ['--session-id', new]); self.assertTrue(argv[2].startswith('dev-session move:'), argv)
+        path = pathlib.Path(re.search(r'The conversation so far is in (\S+)\. Read', argv[2])[1])
+        self.assertEqual(path.parent, self.rhome / '.local/share/dev-session/handoffs'); self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        text = path.read_text()
+        for part in ('Remember PELICAN.', '- Bash: ls', 'Noted PELICAN.', 'moved this session from', 'Folder: %s' % (self.rhome / 'dev/api')):
+            self.assertIn(part, text)
+        self.assertEqual(self.grok_files(), grok)                                  # Grok's own files here were only read
+        # A Grok conversation that was never saved starts fresh, without a transcript.
+        self.ds('move', 'api', '--to', 'local', '--yes')
+        v = self.rec('local'); self.assertEqual(v['agent'], 'grok')
+        self.assertEqual([c for c in self.log('grok') if c[:1] != ['export']][-1], ['--session-id', v['conversation_id']])
 
     def test_not_from_inside_the_session(self):
         cid = self.start()
@@ -1700,6 +1793,8 @@ class MoveCode(Move):
         code, files = self.code('local'), self.state('local')[1]
         out = self.move('box').stdout
         self.assertIn('(new worktree)', out); self.assertIn('with uncommitted changes', out); self.assertIn('not moved', out)
+        self.assertIn('api is in a Git worktree, so its code moves too. To continue it in shop on box as that folder is, '
+                      'without the code, add --conversation-only.', out)
         self.assert_there('local', 'box'); self.assertEqual(self.code('box'), code)
         for f in ('.env', 'target'): self.assertFalse((self.wt('box') / f).exists())
         self.assertEqual(self.state('local')[1], files)                            # the old folder stays as it was
@@ -1737,15 +1832,100 @@ class MoveCode(Move):
         self.g('box', 'checkout', '-q', '--detach'); code = self.code('box')
         self.move('second'); self.assertEqual(self.code('second'), code); self.assertEqual(code[0][0], '')
 
-    def test_project_folder_itself(self):
-        """Not a worktree: the folder on the other machine is a clone, and is brought up to date."""
-        self.ds('main', '--claude', '--folder', 'shop', '--detach')
-        (self.dev / 'shop/README').write_text('changed\n'); (self.dev / 'shop/more').write_text('x')
-        self.sh('git', 'add', 'more', cwd=self.dev / 'shop'); self.sh('git', 'commit', '-qm', 'more', cwd=self.dev / 'shop')
-        (self.rhome / 'dev/shop/.env').write_text('BOX=1\n')
+    def test_project_folder_itself_moves_only_the_conversation(self):
+        """Not a worktree: it continues in the folder there as that is, whatever its branch, changes or other sessions."""
+        shop, there = self.dev / 'shop', self.rhome / 'dev/shop'
+        self.sh('git', 'checkout', '-q', '-b', 'feature', cwd=there); (there / 'README').write_text('box edit\n'); (there / '.env').write_text('BOX=1\n')
+        self.ds('bot', '--terminal', '--folder', 'shop', '--detach', '--machine', 'box')     # someone else works there
+        self.ds('main', '--claude', '--folder', 'shop', '--detach'); self.wait_log('claude', 2)
+        cid = self.record('main')['conversation_id']
+        d = self.home / '.claude/projects' / re.sub('[^A-Za-z0-9]', '-', str(shop)); d.mkdir(parents=True); (d / (cid + '.jsonl')).write_text('main\n')
+        (shop / 'README').write_text('changed\n'); (shop / 'more').write_text('x')
+        self.sh('git', 'add', 'more', cwd=shop); self.sh('git', 'commit', '-qm', 'more', cwd=shop)
+        branch, head = self.g('local', 'branch', '--show-current', folder='shop'), self.g('local', 'rev-parse', 'HEAD', folder='shop')
+        local, box = self.state('local')[:2], self.state('box')[:2]
+        r = self.ds('move', 'main', '--to', 'box', ok=False)                       # what it would do
+        self.assertIn('Not moved', r.stderr)
+        for text in ('code is NOT moved: main continues in that folder on box as it is there.', 'here:  branch %s (%s), with uncommitted changes' % (branch, head[:9]),
+                     'there: branch feature (', 'Note: the uncommitted changes here stay here.', 'Note: bot is also working in %s on box.' % there):
+            self.assertIn(text, r.stdout)
+        r = self.ds('move', 'main', '--to', 'box', '--yes', '--with-code', ok=False)
+        self.assertIn('not in a worktree, so only its conversation moves', r.stderr); self.assertIn('Leave out --with-code', r.stderr)
         self.ds('move', 'main', '--to', 'box', '--yes')
-        for x in (('rev-parse', 'HEAD'), ('status', '--porcelain'), ('diff',)): self.assertEqual(self.g('box', *x, folder='shop'), self.g('local', *x, folder='shop'))
-        self.assertEqual((self.rhome / 'dev/shop/.env').read_text(), 'BOX=1\n'); self.assertEqual(self.live('box'), {'main'})
+        self.assertEqual(self.state('box')[:2], box); self.assertEqual(self.state('local')[:2], local)     # no file changed on either
+        v = self.rec('box', 'main')
+        self.assertEqual((v['cwd'], v['conversation_id']), (str(there), cid)); self.assertEqual(self.log('claude')[-1], ['--resume', cid])
+        self.assertEqual((self.rhome / '.claude/projects' / re.sub('[^A-Za-z0-9]', '-', str(there)) / (cid + '.jsonl')).read_text(), 'main\n')
+        self.assertEqual(self.live('box'), {'main', 'bot'}); self.assertIsNone(self.rec('local', 'main'))
+
+    def test_conversation_only_from_a_worktree(self):
+        box = self.state('box')[:2]
+        out = self.move('box', '--conversation-only').stdout
+        self.assertIn('code is NOT moved: api continues in that folder on box as it is there.', out)
+        self.assertIn('here:  branch api (', out); self.assertIn('there: branch ', out); self.assertNotIn('(new worktree)', out)
+        self.assertEqual(self.state('box')[:2], box); self.assertFalse(self.wt('box').exists())
+        v = self.rec('box')
+        self.assertEqual((v['cwd'], v['conversation_id']), (str(self.rhome / 'dev/shop'), self.cid)); self.assertEqual(self.log('claude')[-1], ['--resume', self.cid])
+
+    def test_asks_whether_the_code_goes_along(self):
+        _, master, screen = self.start_tty('move', 'api', '--to', 'box', '--detach')
+        wait_for(lambda: 'Choose 1 or 2' in screen(), what='question')
+        for text in ('api is in a Git worktree of shop, on branch api. On box, continue it',
+                     '1) in shop, as that folder is there: only the conversation moves',
+                     '2) in shop-wt-api, with branch api, its commits and uncommitted changes'):
+            self.assertIn(text, screen())
+        self.key(master, '3\r'); wait_for(lambda: 'Type 1 or 2' in screen(), what='again')
+        self.key(master, '1\r'); wait_for(lambda: '[y/N]' in screen(), what='confirmation')
+        self.assertIn('code is NOT moved', screen()); self.assertEqual(self.live('local'), {'api'})
+        self.key(master, 'y\r'); wait_for(lambda: 'Open it with' in screen(), what='end of the move', timeout=30)
+        self.assertEqual(self.rec('box')['cwd'], str(self.rhome / 'dev/shop')); self.assertFalse(self.wt('box').exists())
+
+    def box_worktree(self):
+        """Branch api in a worktree on box, from before the session's last commit, with nothing changed."""
+        self.sh('git', 'worktree', 'add', '-q', '-b', 'api', str(self.wt('box')), cwd=self.rhome / 'dev/shop')
+
+    def test_untracked_files_there_stay_unless_one_would_be_overwritten(self):
+        self.box_worktree(); w = self.wt('box')
+        (w / 'notes.txt').write_text('mine\n'); (w / '.env').write_text('BOX=1\n')
+        (w / 'new commit').write_text('theirs\n'); (w / 'sub dir').write_text('a file, where a folder comes\n')
+        r = self.failed('files that Git does not track there, with the same names as files api brings: new commit, sub dir.')
+        self.assertIn('dev-session move api --to box --conversation-only', r.stderr)
+        (w / 'new commit').unlink(); (w / 'sub dir').unlink()
+        repair = self.break_git('update-ref', self.rhome); self.failed(''); repair()       # a failed move puts them back too
+        code = self.code('local')
+        out = self.move('box').stdout
+        self.assertIn('files there that Git does not track stay as they are', out); self.assert_there('local', 'box')
+        self.assertEqual(((w / 'notes.txt').read_text(), (w / '.env').read_text()), ('mine\n', 'BOX=1\n'))
+        got = self.code('box')
+        self.assertEqual(got[0][:4], code[0][:4]); self.assertIn('?? notes.txt', got[0][4])
+        self.assertEqual({k: v for k, v in got[1].items() if k != 'notes.txt'}, code[1])
+
+    def test_refusals_say_why_and_what_works(self):
+        self.box_worktree()
+        self.ds('bot', '--terminal', '--folder', 'shop-wt-api', '--detach', '--machine', 'box')
+        r = self.failed('Session bot is open in %s on ' % self.wt('box'))
+        for text in ('Moving the code of api there would change the files under it.', 'Or continue api there as the folder is, without its code:\n'
+                     '  dev-session move api --to box --conversation-only', 'Or close bot first: dev-session stop bot --machine box'):
+            self.assertIn(text, r.stderr)
+        self.assertNotIn('worktree of its own', r.stderr)                         # it is in that one already
+        self.ds('bot2', '--terminal', '--folder', 'shop', '--detach', '--machine', 'box')
+        r = self.ds('move', 'api', '--to', 'box', '--yes', '--folder', 'shop', '--with-code', ok=False)
+        for text in ('Session bot2 is open in %s on ' % (self.rhome / 'dev/shop'), 'Or give api a worktree of its own there:\n  dev-session move api --to box --folder shop-wt-api',
+                     '  dev-session move api --to box --folder shop --conversation-only', 'dev-session stop bot2 --machine box'):
+            self.assertIn(text, r.stderr)
+        self.assertEqual(self.live('local'), {'api'})
+        r = self.ds('move', 'api', '--to', 'box', '--yes', '--folder', '/elsewhere/nowhere', '--conversation-only', ok=False)
+        self.assertIn('Only the conversation moves, so the project has to be there', r.stderr); self.assertIn('dev-session move api --to box --folder DIR', r.stderr)
+
+    def test_grok_session_moves_with_its_code(self):
+        self.ds('g', '--grok', '--wt', '--folder', 'shop', '--detach'); self.wait_log('grok', 1)
+        w = self.dev / 'shop-wt-g'; (w / 'README').write_text('uncommitted\n')
+        out = self.ds('move', 'g', '--to', 'box', '--yes').stdout
+        self.assertIn('Move g (Grok)', out); self.assertIn('code g at', out)
+        there = self.rhome / 'dev/shop-wt-g'
+        self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); self.assertEqual(self.g('box', 'branch', '--show-current', folder='shop-wt-g'), 'g')
+        v = self.rec('box', 'g'); self.assertEqual((v['agent'], v['cwd']), ('grok', str(there)))
+        self.assertEqual(self.log('grok')[-1], ['--session-id', v['conversation_id']]); self.assertEqual(self.live('box'), {'g'})
 
     def test_other_worktrees_inside_the_folder_stay(self):
         self.g('local', 'worktree', 'add', '-q', '-b', 'inner', str(self.wt('local') / 'trees/inner'))
@@ -1761,7 +1941,7 @@ class MoveCode(Move):
         self.sh('git', 'worktree', 'move', str(self.rhome / 'dev/elsewhere'), str(w), cwd=shop)
         (w / 'README').write_text('theirs\n'); refused('uncommitted changes')
         self.sh('git', 'commit', '-qam', 'theirs', cwd=w); refused('has commits that this one does not')
-        self.sh('git', 'checkout', '-q', '-b', 'other', cwd=w); refused('is on other')
+        self.sh('git', 'checkout', '-q', '-b', 'other', cwd=w); refused('is on branch other, and api is on branch api')
         self.sh('git', 'worktree', 'remove', '--force', str(w), cwd=shop); w.mkdir(); (w / 'x').write_text('x'); refused('something else')
         merge = pathlib.Path(self.g('local', 'rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD'))
         merge.write_text(self.g('local', 'rev-parse', 'HEAD') + '\n'); r = self.move('second', ok=False); self.assertIn('not finished', r.stderr); merge.unlink()

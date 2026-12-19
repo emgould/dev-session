@@ -2346,11 +2346,21 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.assertTrue((self.rhome / '.local/bin/dev-session').exists())
         r = self.ds('uninstall', '--machine', 'box', exe=self.exe, ok=False)
         self.assertIn('add --yes', r.stdout + r.stderr); self.assertTrue((self.rhome / '.local/bin/dev-session').exists())
-        self.ds('uninstall', '--machine', 'box', '--yes', exe=self.exe)
+        listed = self.home / '.config/tmux-session-manager/machines.json'
+        self.assertIn('box', json.loads(listed.read_text()))            # nothing was removed, so it stays
+        r = self.ds('uninstall', '--machine', 'box', '--yes', exe=self.exe)
+        self.assertIn('dev-session machine add box user@box', r.stdout); self.assertEqual(json.loads(listed.read_text()), {})
         self.assertEqual((self.rhome / '.tmux.conf').read_text(), 'set -g mouse off\n')
         self.assertEqual([str(p) for p in self.rhome.rglob('*') if 'dev-session' in p.name or ('tmux-session-manager' in p.name and p.name != 'tmux-session-manager')], [])
         self.assertFalse((self.rhome / '.local/share/tmux-session-manager').exists())
         self.assertTrue(self.exe.exists())
+
+    def test_machine_where_it_is_already_gone(self):
+        self.first_install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=self.exe)
+        (self.rhome / '.local/bin/dev-session').unlink()
+        self.assertIn('box is no longer in your list', self.ds('uninstall', '--machine', 'box', exe=self.exe).stdout)
+        self.assertEqual(json.loads((self.home / '.config/tmux-session-manager/machines.json').read_text()), {})
 
     def test_machine_that_is_too_old_to_uninstall(self):
         self.first_install()

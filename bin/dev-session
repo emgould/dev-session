@@ -898,8 +898,8 @@ def remote_sessions(ms):
     with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
         return dict(zip(ms, ex.map(machine_sessions, ms.values())))
 
-def forward(m, extra=()):
-    """Run this same dev-session command on machine m, in this terminal."""
+def forward(m, extra=(), wait=False):
+    """Run this same dev-session command on machine m, in this terminal. With wait, come back with its exit code."""
     argv, skip = [], False
     for x in sys.argv[1:]:
         if skip: skip = False; continue
@@ -908,7 +908,9 @@ def forward(m, extra=()):
         argv.append(x)
     # Notice a dead connection within a minute instead of hanging.
     alive = ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4']
-    os.execvp('ssh', ['ssh', *SSH_OPTS, *alive, '-t', m['host'], remote_command(m, argv + list(extra))])
+    cmd = ['ssh', *SSH_OPTS, *alive, '-t', m['host'], remote_command(m, argv + list(extra))]
+    if wait: return subprocess.run(cmd).returncode
+    os.execvp('ssh', cmd)
 
 def pick(title, options):
     """Arrow-key menu on the terminal. options: [(label, selectable)].
@@ -1782,6 +1784,24 @@ def remove_empty(*folders):
     for d in folders:
         try: os.rmdir(d)
         except OSError: pass                              # not empty, or not there
+
+def gone_from(m):
+    """True if machine m can be reached and has no dev-session (any more)."""
+    r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'],
+                        as_user(m, shlex.join(['sh', '-lc', 'test -e "${1:-$HOME/.local/bin/dev-session}"', 'sh', m.get('executable') or '']))],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    return r.returncode == 1                              # 255: ssh itself failed
+
+def uninstall_from(name, m):
+    """Uninstall on machine m and take it off the list, or the next upgrade --machine all would install it there again."""
+    code = 0
+    if not gone_from(m):
+        check_uninstall(name, m)
+        code = forward(m, wait=True)
+    if code or not gone_from(m): raise SystemExit(code)   # it failed, or the answer was no
+    ms = machines(); ms.pop(name, None); save_machines(ms)
+    print('%s is no longer in your list of machines. To add it again: dev-session machine add %s %s%s'
+          % (name, name, m['host'], ' --run-as ' + m['user'] if m.get('user') else ''))
 
 def check_uninstall(name, m):
     """An older dev-session on machine m would take the word uninstall for a session name."""
@@ -3114,7 +3134,7 @@ def main():
 
     if a.machine not in (None, 'local'):
         m = machine_named(a.machine, machines())
-        if cmd == 'uninstall': check_uninstall(a.machine, m)
+        if cmd == 'uninstall': uninstall_from(a.machine, m); return
         forward(m)
 
     if a.set_root is not None:

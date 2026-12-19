@@ -101,7 +101,7 @@ It lists what it will do and asks first. Then your tmux setup is as it was befor
 
 Your projects, worktrees and conversations are never touched. Session records, your machines and `local.tmux.conf` are kept, so installing again picks them up; `--purge` removes them too. The repository and programs such as tmux stay.
 
-To remove it from another machine, run `dev-session uninstall --machine NAME` first. `--yes` skips the question.
+To remove it from another machine, run `dev-session uninstall --machine NAME` first. That also takes it off your list of machines, so `upgrade --machine all` doesn't install it there again. `--yes` skips the question.
 
 ## Everyday use
 

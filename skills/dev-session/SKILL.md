@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | switch-agent AGENT | move NAME --to MACHINE | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | switch-agent AGENT | move NAME --to MACHINE [--with-code|--conversation-only] | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -22,9 +22,9 @@ Sessions always run on **this** machine, the one you are running on. Never add `
 - **`switch-agent AGENT`:** hands the session you are running in to another agent (e.g. `grok` or `claude`), with a transcript of the conversation so far. Switching back later resumes your own conversation.
   1. Tell the user, in one message, that this conversation ends now and their tab reopens with AGENT, which is given the transcript.
   2. Then, as your last step, run `dev-session switch-agent AGENT --machine local`. Run nothing after it. If it prints an error instead of "Switching …", show the error.
-- **`move NAME --to MACHINE`:** closes a Claude session and continues it on another machine (`local` is this one), with its Git branch and uncommitted changes but not ignored files such as `.env`.
-  1. Run `dev-session` with the arguments as typed, without `--yes`, and with `</dev/null` at the end. It shows what would be moved and stops with "Not moved". Show the user the folders and every note, and ask them to confirm. On any other error, show it and stop.
-  2. Run the same command with `--yes --detach` and show the user the result. Stop there; don't switch sessions.
+- **`move NAME --to MACHINE`:** closes an agent session and continues it on another machine (`local` is this one). A session in a project's main folder moves only its conversation, into the same folder there as that folder is. A session in a worktree can take its Git branch and uncommitted changes along (never ignored files such as `.env`), or move only its conversation into the project's main folder there. Claude continues its own conversation; Grok gets a transcript in a new conversation.
+  1. Run `dev-session` with the arguments as typed, without `--yes`, and with `</dev/null` at the end. It shows what would be moved and stops with "Not moved". Show the user the folders, the code line and every note. If it says the session is in a Git worktree, so its code moves too, ask the user whether the code should go along or only the conversation; otherwise just ask them to confirm. On any other error, show it (with the command it suggests) and stop.
+  2. Run the same command with `--yes --detach`, plus `--conversation-only` if the user wants only the conversation moved from a worktree, and show the user the result. Stop there; don't switch sessions.
 - **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
 - **No arguments:** go to step 2.
 

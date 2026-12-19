@@ -834,6 +834,7 @@ class Machines(Env):
         self.assertEqual(json.loads((self.home / '.config/tmux-session-manager/machines.json').read_text()),
                          {'box': {'host': 'user@box'}})
         self.assertTrue(os.access(self.rhome / '.local/bin/dev-session', os.X_OK))
+        self.assertTrue(os.access(self.rhome / '.local/bin/tmux-find', os.X_OK))
         self.assertTrue((self.rhome / '.local/share/tmux-session-manager/src/setup.sh').exists())
         self.assertTrue((self.rhome / '.claude/skills/ds/SKILL.md').exists())
         self.assertEqual(self.log('ssh-copy-id'), [])            # key login already worked
@@ -2147,9 +2148,9 @@ class ToolKeys(Env):
         self.start()
         keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         for key, text in (('y', 'yazi'), ('b', 'yazi --client-id 1'), ('v', 'vim'), ('g', 'glow -p'),
-                          ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
+                          ('f', 'tmux-find'), ('F', 'tmux-find --global'), ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
             self.assertIn(text, keys[key], key)
-        for key in 'ybvgtr?':
+        for key in 'fFybvgtr?':
             self.assertIn('(Ctrl+B %s)' % key, keys['h'])
         self.key('h'); wait_for(lambda: 'Files in a popup: yazi (Ctrl+B y)' in self.screen(), what='menu')
         self.press('y'); wait_for(lambda: 'yazi is not installed' in self.screen(), what='message from the menu')
@@ -2163,6 +2164,9 @@ class ToolKeys(Env):
             wait_for(lambda msg=msg: msg in self.screen(), what=tool + ' message')
             self.assertEqual(self.panes(), before)
             self.press('Escape'); wait_for(lambda: 'is not installed' not in self.screen(), what='message gone')
+        for key in 'fF':
+            self.key(key); wait_for(lambda: 'fd and fzf are needed' in self.screen(), what=key + ' message')
+            self.press('Escape'); wait_for(lambda: 'are needed' not in self.screen(), what='message gone')
 
     def test_b_opens_yazi_beside_and_closes_only_that_pane(self):
         self.start(['yazi'])
@@ -2191,6 +2195,23 @@ class ToolKeys(Env):
         wait_for(lambda: (self.logs / 'glow.args').exists(), what='glow started')
         self.assertEqual((self.logs / 'glow.args').read_text().split(), ['-p', 'notes.md'])
         self.assertEqual(len(self.panes()), 2)
+
+    def test_f_and_F_open_the_finder_in_the_right_folder(self):
+        self.start(['fd', 'fzf'])
+        finder = self.home / '.local/bin/tmux-find'; finder.parent.mkdir(parents=True, exist_ok=True)
+        finder.touch(); finder.chmod(0o755)
+        start = self.tmux('display-message', '-p', '-t', 'api:', '#{session_path}').stdout.strip()
+        folder = (self.tmp / 'my folder'); folder.mkdir()
+        self.tmux('new-window', '-t', 'api:', '-c', str(folder))
+        wait_for(lambda: self.tmux('display-message', '-p', '-t', 'api:', '#{pane_current_path}').stdout.strip() == str(folder), what='shell in folder')
+        for key, where, args in (('f', str(folder), ''), ('F', start, '--global')):
+            out = self.logs / ('finder' + key)
+            finder.write_text('#!/bin/sh\npwd > "%s.tmp"; echo "$*" >> "%s.tmp"; mv "%s.tmp" "%s"; echo finder-stub; read x\n' % ((out,) * 4))
+            self.tmux('set-environment', '-g', 'PATH', str(self.tmp / 'tools') + ':/usr/bin:/bin')
+            self.key(key); wait_for(lambda: 'finder-stub' in self.screen(), what=key + ' popup')
+            got = out.read_text().split('\n')
+            self.assertEqual((os.path.realpath(got[0]), got[1]), (os.path.realpath(where), args))
+            self.press('Enter'); wait_for(lambda: 'finder-stub' not in self.screen(), what='popup closed')
 
     def test_t_shows_and_hides_a_scratch_terminal(self):
         self.start()
@@ -2242,6 +2263,73 @@ class ToolKeys(Env):
         self.tmux('source-file', str(ROOT / 'config/tmux.conf'))     # reloading doesn't add the same entries again
         self.assertEqual(opt('-s', 'terminal-features').splitlines().count('xterm*:clipboard'), 1)
         self.assertEqual(opt('-g', 'update-environment').splitlines().count('TERM_PROGRAM'), 1)
+
+
+class Finder(Env):
+    '''bin/tmux-find with stubs for fd, fzf and the programs that open a file.'''
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'finder'; self.bin.mkdir()
+        self.dir = self.tmp / 'my project'; self.dir.mkdir()
+        self.stub('fd', 'printf "%s\\n" "$@" > "$STUB_LOG/fd"\nprintf "%s\\n" "$FD_FINDS"\nexit ${FD_EXIT:-0}')
+        self.stub('fzf', 'printf "%s\\n" "$@" > "$STUB_LOG/fzf"\ncat > "$STUB_LOG/list"\n[ -n "$PICK" ] || exit 130\necho "$PICK"')
+        for name in ('nvim', 'yazi', 'bat'): self.stub(name, 'printf "%s\\n" "$@" > "$STUB_LOG/' + name + '"')
+
+    def stub(self, name, body):
+        p = self.bin / name; p.write_text('#!/bin/sh\n%s\n' % body); p.chmod(0o755)
+
+    def find(self, *a, cwd=None, **env):
+        for f in self.logs.iterdir(): f.unlink()
+        # The stubs come first; a real fd, fzf or nvim of this machine stays behind them.
+        return subprocess.run(['bash', str(ROOT / 'bin/tmux-find'), *a], cwd=cwd or self.dir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              env={**self.env, 'PATH': str(self.bin) + ':/usr/bin:/bin', 'STUB_LOG': str(self.logs), **env}, timeout=30)
+
+    def args(self, name): return (self.logs / name).read_text().splitlines()
+
+    def test_a_file_opens_in_the_editor_and_a_folder_in_yazi(self):
+        f = self.dir / 'a file.txt'; f.write_text('x')
+        self.assertEqual(self.find(PICK=str(f)).returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
+        self.assertEqual(os.path.realpath(self.args('fd')[-1]), os.path.realpath(self.dir))
+        self.assertEqual(self.find(PICK=str(self.dir)).returncode, 0)
+        self.assertEqual(self.args('yazi'), [str(self.dir)])
+        r = self.find()                                              # Esc
+        self.assertEqual((r.returncode, r.stdout, [n for n in ('nvim', 'yazi') if (self.logs / n).exists()]), (0, '', []))
+
+    def test_a_pick_opens_though_fd_failed(self):
+        f = self.dir / 'a.txt'; f.write_text('x')                    # a folder it can't read, or the pick came before it was done
+        self.assertEqual(self.find(PICK=str(f), FD_EXIT='1').returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
+
+    def test_listed_folders_and_excludes(self):
+        one, two = self.home / 'one', self.dir / 'src'; one.mkdir(); two.mkdir()
+        (self.dir / 'x.log').write_text('')                          # an unquoted *.log would become this
+        (self.dir / '.tmux.find.conf').write_text('# mine\n~/one\n  ./src  \n\n!*.log\n~/missing')
+        r = self.find('--global')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fd = self.args('fd')
+        self.assertEqual([os.path.realpath(x) for x in fd[-2:]], [os.path.realpath(one), os.path.realpath(two)])
+        self.assertEqual(fd[fd.index('*.log') - 1], '--exclude')
+        reload = next(x for x in self.args('fzf') if x.startswith('ctrl-f:')).split('reload(', 1)[1][:-1]
+        subprocess.run(['sh', '-c', reload], cwd=self.dir, env={**self.env, 'PATH': str(self.bin) + ':/usr/bin:/bin', 'STUB_LOG': str(self.logs)}, check=True, capture_output=True)
+        self.assertEqual(self.args('fd'), fd)                        # Ctrl+F lists the same again
+
+    def test_no_list_of_folders_says_so(self):
+        r = self.find('--global')
+        self.assertIn('No .tmux.find.conf in', r.stdout); self.assertNotEqual(r.returncode, 0)
+
+    def test_regex_search_turns_fzf_matching_off(self):
+        self.find()
+        binds = [x for x in self.args('fzf') if x.startswith('ctrl-')]
+        self.assertIn('+disable-search+reload(', next(x for x in binds if x.startswith('ctrl-r:')))
+        self.assertIn('+enable-search+reload(', next(x for x in binds if x.startswith('ctrl-f:')))
+
+    def test_debian_names(self):
+        (self.bin / 'fd').rename(self.bin / 'fdfind')
+        if shutil.which('fd', path='/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin'): self.skipTest('a real fd is installed')
+        f = self.dir / 'a.txt'; f.write_text('x')
+        self.assertEqual(self.find(PICK=str(f)).returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
 
 
 class CheatSheet(unittest.TestCase):

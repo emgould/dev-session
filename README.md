@@ -139,13 +139,14 @@ Press **Ctrl+B**, release it, then press:
 | `W` | Size this window for the terminal you used last, instead of the largest |
 | `d` | Detach. Everything keeps running |
 | `t` | Scratch terminal in a popup. Press again to hide it; it keeps running |
+| `f` / `F` | [Find a file](#find-files) in this folder / in the folders you listed, and open it ([fd and fzf](#optional-tools)) |
 | `y` | Files in a popup ([yazi](#optional-tools)) |
 | `b` | Files beside the current pane ([yazi](#optional-tools)). Press again to close them |
 | `v` | Type a file name and open it in Vim ([vim](#optional-tools)) |
 | `g` | Type a Markdown file name and show it beside the current pane ([glow](#optional-tools)) |
 | `r` | Reload the tmux config |
 
-Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r`, `g`, `<`, `>` and `-` replace tmux's clock, redraw, (in newer tmux) window-move, window and pane menus, and delete-buffer keys. Windows and panes are numbered from 1.
+Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r`, `f`, `g`, `<`, `>` and `-` replace tmux's clock, redraw, find-window, (in newer tmux) window-move, window and pane menus, and delete-buffer keys. Windows and panes are numbered from 1.
 
 **Copy:** drag with the mouse to select text; letting go copies it to the clipboard of the terminal you type in, also over SSH.
 
@@ -169,6 +170,31 @@ If a session is open in several terminals, it is sized for the largest, so openi
 
 Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option key to send Meta/Escape (iTerm2: *Esc+*), or it types `∫`.
 
+### Find files
+
+Ctrl+B `f` finds files and folders by name in the current pane's folder. Type part of the name; the right side shows the file. Keys in the list:
+
+| Key | Action |
+| --- | --- |
+| Enter | Open: a file in nvim (or vim), a folder in yazi |
+| Ctrl+E | Edit it, then come back to the list |
+| Ctrl+R | Search for what you typed as a regular expression. Press it again after changing the text |
+| Ctrl+F | Back to normal search |
+| Esc | Close |
+
+Ctrl+B `F` searches the folders you list in `.tmux.find.conf`, in the folder the session started in. Without that file it uses `~/.local/bin/tmux.find.conf`. One folder a line:
+
+```
+# folders to search
+~/dev
+./src
+# names to leave out
+!build
+!*.log
+```
+
+`.git`, `node_modules`, `target`, `dist`, `.next`, `.turbo`, `coverage` and `.DS_Store` are always left out. Ctrl+B `f` also uses the `.tmux.find.conf` of the folder it searches, if there is one.
+
 ### Optional tools
 
 A few keys open other programs. Install the ones you want on each machine where you use those keys. Without one, its key just says it is not installed.
@@ -177,6 +203,8 @@ A few keys open other programs. Install the ones you want on each machine where 
 | --- | --- | --- | --- |
 | [yazi](https://github.com/sxyazi/yazi) (file manager) | Ctrl+B `y`, Ctrl+B `b` | `brew install yazi` | see [yazi's install page](https://yazi-rs.github.io/docs/installation) |
 | [glow](https://github.com/charmbracelet/glow) (shows Markdown) | Ctrl+B `g` | `brew install glow` | see [glow's install page](https://github.com/charmbracelet/glow#installation) |
+| [fd](https://github.com/sharkdp/fd) and [fzf](https://github.com/junegunn/fzf) (find files) | Ctrl+B `f`, Ctrl+B `F` | `brew install fd fzf` | `sudo apt install fd-find fzf` |
+| [bat](https://github.com/sharkdp/bat) (colours in the file preview) and [nvim](https://neovim.io) (opens the file; else vim) | Ctrl+B `f`, Ctrl+B `F` | `brew install bat neovim` | `sudo apt install bat neovim` |
 | vim (editor) | Ctrl+B `v` | preinstalled | `sudo apt install vim` |
 
 tmux looks for them on the PATH it was started with. `dev-session` and the login hook add Homebrew and `~/.local/bin`, so a tool installed there is found. A tool you install later is found the next time you press its key.
@@ -334,6 +362,7 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `~/.local/share/dev-session/` | One record per session |
 | `~/.config/tmux-session-manager/machines.json` | Your registered machines |
 | `~/.config/tmux-session-manager/local.tmux.conf` | Your own tmux tweaks for this machine |
+| `~/.local/bin/tmux-find` | Ctrl+B `f` and `F`. Your folders for `F` go in `.tmux.find.conf` or `~/.local/bin/tmux.find.conf`, which upgrades leave alone |
 | `~/.config/tmux-session-manager/keys.txt` | The Ctrl+B `?` cheat sheet |
 | `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |
 
@@ -355,6 +384,7 @@ Rarely needed: `dev-session adopt NAME [--claude|--grok]` registers a tmux sessi
 bin/dev-session            the CLI (one Python file, standard library only)
 config/tmux.conf           keys, menu and footer
 config/keys.txt            the Ctrl+B ? cheat sheet (a test checks it lists every key in tmux.conf)
+bin/tmux-find              Ctrl+B f and F: find files
 platform/restore_hook.py   launchd / systemd hook that restores sessions at login
 setup.sh                   installer
 tests/                     integration tests (CI on macOS and Linux)

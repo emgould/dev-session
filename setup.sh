@@ -23,6 +23,7 @@ printf '%s\n' "$src" > "$cfg/source"
 install -m 644 config/tmux.conf "$cfg/tmux.conf"
 install -m 644 config/keys.txt "$cfg/keys.txt"
 install -m 755 bin/dev-session "$HOME/.local/bin/dev-session"
+install -m 755 bin/tmux-find "$HOME/.local/bin/tmux-find"
 # /dev-session and /ds for Claude Code and Grok (Grok also reads ~/.claude/skills).
 # A skill of the same name that we did not install is left alone.
 for s in dev-session ds; do

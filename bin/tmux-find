@@ -67,6 +67,7 @@ if [ "${1:-}" = "--global" ]; then
 
   if [ "${#SEARCH_DIRS[@]}" -eq 0 ]; then
     SEARCH_DIRS=("$HOME")
+    FD_EXCLUDES+=(--exclude /Library)      # only ~/Library: apps' own files on a Mac, which can take many minutes
   fi
 else
   RAW="${1:-$(git rev-parse --show-toplevel 2>/dev/null || echo "$BASE_DIR")}"

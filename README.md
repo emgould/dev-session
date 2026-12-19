@@ -183,7 +183,7 @@ Ctrl+B `f` finds files and folders by name in the Git project the current pane i
 | Ctrl+F | Back to normal search |
 | Esc | Close |
 
-Ctrl+B `F` searches your home folder. To search other folders instead, list them in `.tmux.find.conf` in the folder the session started in, or in `~/.local/bin/tmux.find.conf` for every session. One folder a line:
+Ctrl+B `F` searches your home folder (without `~/Library` on a Mac). To search other folders instead, list them in `.tmux.find.conf` in the folder the session started in, or in `~/.local/bin/tmux.find.conf` for every session. One folder a line:
 
 ```
 # folders to search

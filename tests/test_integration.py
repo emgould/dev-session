@@ -2349,9 +2349,9 @@ class Finder(Env):
             r = self.find(*a, **kw); self.assertEqual((r.returncode, r.stdout), (0, ''), r.stderr)
             return os.path.realpath(self.args('fd')[-1])
         home = os.path.realpath(self.home)
-        self.assertEqual(searched('--global'), home)
+        self.assertEqual(searched('--global'), home); self.assertIn('/Library', self.args('fd'))
         sub = self.dir / 'src/deep'; sub.mkdir(parents=True)
-        self.assertEqual(searched(cwd=sub), os.path.realpath(sub))    # not in a Git project
+        self.assertEqual(searched(cwd=sub), os.path.realpath(sub)); self.assertNotIn('/Library', self.args('fd'))   # not in a Git project
         subprocess.run(['git', 'init', '-q', str(self.dir)], check=True, env=self.env)
         self.assertEqual(searched(cwd=sub), os.path.realpath(self.dir))
         (self.dir / '.tmux.find.conf').write_text('!build\n')         # excludes, but no folders

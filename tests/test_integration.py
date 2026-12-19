@@ -1532,6 +1532,7 @@ class SwitchAgent(Env):
     def test_agent_that_does_not_start_puts_the_old_one_back(self):
         cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember KITE.')); before = self.record('work')
         (self.logs / 'grok-fails').touch()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
         r = self.ds('switch-agent', 'grok', 'work', ok=False)
         self.assertIn('Not switched: Grok stopped as soon as it started. work runs Claude Code again', r.stderr)
         self.assertEqual(self.record('work'), before)
@@ -2267,6 +2268,7 @@ class PiSwitch(SwitchAgent):
 
     def test_pi_that_does_not_start_puts_the_old_one_back(self):
         cid = self.start_claude(); self.claude_said(cid, ('user', 'x')); before = self.record('work'); (self.logs / 'pi-fails').touch()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
         self.assertIn('Pi stopped as soon as it started', self.ds('switch-agent', 'pi', 'work', ok=False).stderr)
         self.assertEqual(self.record('work'), before)
 

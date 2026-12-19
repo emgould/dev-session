@@ -2130,6 +2130,7 @@ class ToolKeys(Env):
         # yazi, glow or vim (often in the same folder as tmux or less) is never found.
         for name in ('tmux', 'less'):
             (bin_ / name).symlink_to(shutil.which(name, path=self.env['PATH']))
+        exe = self.home / '.local/bin/dev-session'; exe.parent.mkdir(parents=True, exist_ok=True); exe.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, BIN)); exe.chmod(0o755)
         (self.home / '.tmux.conf').write_text('source-file "%s"\n' % (ROOT / 'config/tmux.conf'))
         cfg = self.home / '.config/tmux-session-manager'; shutil.copy(ROOT / 'config/keys.txt', cfg / 'keys.txt')
         r = self.tmux('-f', str(self.home / '.tmux.conf'), 'new-session', '-d', '-s', 'api', '-x', '200', '-y', '28')
@@ -2153,20 +2154,46 @@ class ToolKeys(Env):
         for key in 'fFybvgtr?':
             self.assertIn('(Ctrl+B %s)' % key, keys['h'])
         self.key('h'); wait_for(lambda: 'Files in a popup: yazi (Ctrl+B y)' in self.screen(), what='menu')
-        self.press('y'); wait_for(lambda: 'yazi is not installed' in self.screen(), what='message from the menu')
+        self.press('y'); wait_for(lambda: 'Ctrl+B y needs yazi' in self.screen(), what='offer from the menu')
 
-    def test_missing_tool_shows_a_message_instead_of_a_pane(self):
-        self.start()
-        for key, tool in (('y', 'yazi'), ('b', 'yazi'), ('v', 'vim'), ('g', 'glow')):
+    def brew(self, script='exit 0'):
+        '''A Homebrew that only writes down what it is asked for, and runs script.'''
+        p = self.tmp / 'tools/brew'; p.write_text('#!/bin/sh\necho "$@" >> "$STUB_LOG/brew"\n%s\n' % script); p.chmod(0o755)
+
+    def test_missing_tool_offers_to_install_it(self):
+        self.start(); self.brew()
+        for key, tools, cmd in (('y', 'yazi', 'yazi'), ('b', 'yazi', 'yazi'), ('v', 'vim', 'vim'), ('g', 'glow', 'glow'),
+                                ('f', 'fd and fzf', 'fd fzf'), ('F', 'fd and fzf', 'fd fzf')):
             before = self.panes()
             self.key(key)
-            msg = '%s is not installed: see README, Optional tools' % tool
-            wait_for(lambda msg=msg: msg in self.screen(), what=tool + ' message')
+            wait_for(lambda: 'Press i to install' in self.screen(), what=key + ' offer')
+            self.assertIn('Ctrl+B %s needs %s, not installed on ' % (key, tools), self.screen())
+            self.assertIn('brew install ' + cmd, self.screen())
+            self.assertEqual('bat and nvim' in self.screen(), key in 'fF')
+            self.press('n'); wait_for(lambda: 'Press i to install' not in self.screen(), what='popup closed')
             self.assertEqual(self.panes(), before)
-            self.press('Escape'); wait_for(lambda: 'is not installed' not in self.screen(), what='message gone')
-        for key in 'fF':
-            self.key(key); wait_for(lambda: 'fd and fzf are needed' in self.screen(), what=key + ' message')
-            self.press('Escape'); wait_for(lambda: 'are needed' not in self.screen(), what='message gone')
+        self.assertFalse((self.logs / 'brew').exists())              # nothing was installed
+
+    def test_i_installs_the_tool_and_then_opens_it(self):
+        self.start(['made-yazi', 'made-glow'])
+        t = self.tmp / 'tools'
+        self.brew('/bin/mv "%s/made-$2" "%s/$2"' % (t, t))
+        self.key('y'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer')
+        self.press('i'); wait_for(lambda: 'made-yazi-stub' in self.screen(), what='yazi opened')
+        self.assertEqual((self.logs / 'brew').read_text(), 'install yazi\n')
+        self.press('C-c'); wait_for(lambda: 'made-yazi-stub' not in self.screen(), what='popup closed')
+        (t / 'yazi').rename(t / 'made-yazi')
+        self.key('b'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer again')
+        self.press('i'); wait_for(lambda: len(self.panes()) == 2, what='yazi pane beside')
+        self.key('g'); wait_for(lambda: 'Press i to install' in self.screen(), what='glow offer')
+        self.press('i'); wait_for(lambda: 'File path:' in self.screen(), what='prompt for glow')
+
+    def test_failed_install_says_so(self):
+        self.start(); self.brew('exit 1')
+        self.key('g'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer')
+        self.press('i'); wait_for(lambda: 'That did not work.' in self.screen(), what='failure')
+        self.press('n'); wait_for(lambda: 'That did not work.' not in self.screen(), what='popup closed')
+        self.assertEqual(len(self.panes()), 1)
 
     def test_b_opens_yazi_beside_and_closes_only_that_pane(self):
         self.start(['yazi'])
@@ -2330,6 +2357,51 @@ class Finder(Env):
         f = self.dir / 'a.txt'; f.write_text('x')
         self.assertEqual(self.find(PICK=str(f)).returncode, 0)
         self.assertEqual(self.args('nvim'), [str(f)])
+
+
+class Tools(Env):
+    '''dev-session tools, with stub package managers.'''
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'pkg'; self.bin.mkdir()
+        self.penv = dict(self.env, PATH=str(self.bin))
+
+    def stub(self, *names):
+        for name in names:
+            p = self.bin / name; p.write_text('#!/bin/sh\necho "%s $*" >> "$STUB_LOG/installs"\n[ "${0##*/}" != sudo ] || "$@"\n' % name); p.chmod(0o755)
+
+    def tools(self, *a):
+        return subprocess.run([sys.executable, str(BIN), 'tools', *a], env=self.penv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def test_lists_and_installs_with_homebrew(self):
+        self.stub('brew', 'fd', 'fzf', 'bat', 'nvim', 'yazi', 'vim')
+        with_glow = shutil.which('glow', path='/opt/homebrew/bin:/usr/local/bin') and sys.platform == 'darwin'
+        r = self.tools()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^fzf +installed +Ctrl\+B f F')
+        self.assertFalse((self.logs / 'installs').exists())          # it only shows how, without a terminal
+        if with_glow: self.skipTest('a real glow is installed')
+        self.assertRegex(r.stdout, r'(?m)^glow +not installed +Ctrl\+B g')
+        self.assertIn('  brew install glow\n', r.stdout)
+        self.assertEqual(self.tools('--yes').returncode, 0)
+        self.assertEqual((self.logs / 'installs').read_text(), 'brew install glow\n')
+
+    @unittest.skipIf(sys.platform == 'darwin', 'apt is for Linux')
+    def test_apt_and_tools_without_a_package(self):
+        self.stub('apt-get', 'sudo', 'fzf', 'vim')
+        r = self.tools('--yes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('apt-get install -y fd-find bat neovim', r.stdout)
+        for t in ('yazi', 'glow'): self.assertIn('%s: no package for this machine. See https://' % t, r.stdout)
+        self.assertIn('apt-get update\n', (self.logs / 'installs').read_text())
+        self.assertIn('apt-get install -y fd-find bat neovim\n', (self.logs / 'installs').read_text())
+
+    def test_every_key_that_needs_a_tool_offers_it(self):
+        conf = (ROOT / 'config/tmux.conf').read_text()
+        keys = re.search(r'^KEY_TOOLS = \{.*?^\}', BIN.read_text(), re.M | re.S).group()
+        want = set(re.findall(r"'(\w)': \(\[", keys))
+        self.assertEqual(set(re.findall(r'--tools-for (\w)', conf)), want)
+        for k in want: self.assertEqual(conf.count('--tools-for %s"' % k), 2, k)      # the key and the menu
 
 
 class CheatSheet(unittest.TestCase):

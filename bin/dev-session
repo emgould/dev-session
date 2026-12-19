@@ -31,10 +31,11 @@
   dev-session paste                run by an iTerm2 key: pastes the copied image or files into
                                    the session, on whichever machine it runs
   dev-session doctor               check this machine
+  dev-session tools [--yes]        the optional programs the Ctrl+B keys use, and install missing ones
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
 """
-import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, unicodedata, uuid
+import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, tty, unicodedata, uuid
 
 H = pathlib.Path.home()
 C = H / '.config/tmux-session-manager'
@@ -91,7 +92,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename', 'switch-agent']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'tools', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename', 'switch-agent']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -1258,6 +1259,86 @@ def cmd_doctor(snapshots_only):
         print('WARNING: other tmux snapshot/restore services found. They are not migrated or changed;')
         print('disable them yourself if they conflict with the dev-session restore hook:')
         for x in other: print('  ' + x)
+
+TOOLS = {   # optional programs: (commands, any one will do; what it does; Homebrew package; apt package or None; web page)
+    'fd': (('fd', 'fdfind'), 'finds files', 'fd', 'fd-find', 'https://github.com/sharkdp/fd'),
+    'fzf': (('fzf',), 'picks one from the list', 'fzf', 'fzf', 'https://github.com/junegunn/fzf'),
+    'bat': (('bat', 'batcat'), 'colours the file preview', 'bat', 'bat', 'https://github.com/sharkdp/bat'),
+    'nvim': (('nvim',), 'opens the file found, else vim', 'neovim', 'neovim', 'https://neovim.io'),
+    'yazi': (('yazi',), 'file manager', 'yazi', None, 'https://yazi-rs.github.io/docs/installation'),
+    'glow': (('glow',), 'shows Markdown', 'glow', None, 'https://github.com/charmbracelet/glow#installation'),
+    'vim': (('vim',), 'editor', 'vim', 'vim', 'https://www.vim.org/download.php'),
+}
+KEY_TOOLS = {   # Ctrl+B key in config/tmux.conf: (tools it can't do without, tools it is better with)
+    'f': (['fd', 'fzf'], ['bat', 'nvim']), 'F': (['fd', 'fzf'], ['bat', 'nvim']),
+    'y': (['yazi'], []), 'b': (['yazi'], []), 'v': (['vim'], []), 'g': (['glow'], []),
+}
+
+def missing_tools(names, path=None):
+    return [t for t in names if not any(shutil.which(c, path=path) for c in TOOLS[t][0])]
+
+def install_plan(names):
+    """(commands that install names here, names that have no package here). Homebrew, or else apt."""
+    if shutil.which('brew'): return [['brew', 'install', *(TOOLS[t][2] for t in names)]] if names else [], []
+    if not shutil.which('apt-get'): return [], list(names)
+    sudo = [] if os.geteuid() == 0 else ['sudo']
+    pkgs = [TOOLS[t][3] for t in names if TOOLS[t][3]]
+    return ([[*sudo, 'apt-get', 'update'], [*sudo, 'apt-get', 'install', '-y', *pkgs]] if pkgs else []), [t for t in names if not TOOLS[t][3]]
+
+def show_plan(cmds, pages):
+    if cmds: print('  ' + ' && '.join(shlex.join(c) for c in cmds))
+    for t in pages: print('  %s: no package for this machine. See %s' % (t, TOOLS[t][4]))
+
+def install(cmds):
+    for c in cmds:
+        if subprocess.run(c).returncode: return False
+    return True
+
+def press_key(prompt):
+    """One key, without Enter. '' for Ctrl+C."""
+    print(prompt, end='', flush=True)
+    fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd); return os.read(fd, 32).decode('utf-8', 'replace')
+    except KeyboardInterrupt: return ''
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old); print(flush=True)
+
+def tools_popup(key):
+    """In a popup: key needs a tool tmux can't find. Offer to install it. tmux then opens the key's tool if it is there."""
+    need, extra = KEY_TOOLS[key]
+    path = os.pathsep.join(_path)                          # what tmux searches, not what dev-session adds
+    miss = missing_tools(need, path)
+    if not miss: return
+    print("Ctrl+B %s needs %s, not installed on %s.\n" % (key, ' and '.join(miss), os.uname().nodename.split('.')[0]))
+    cmds, pages = install_plan(miss)
+    show_plan(cmds, pages)
+    also = missing_tools(extra, path)
+    if also: print('\nIt also uses %s if installed. "dev-session tools" installs every optional tool.' % ' and '.join(also))
+    print()
+    if not cmds or pages: press_key('Press any key to close. '); return
+    if press_key('Press i to install now, or any other key to close. ') != 'i': return
+    print()
+    ok = install(cmds)
+    miss = missing_tools(need, path)
+    if miss: press_key('\n%s Press any key to close. ' % ('Installed, but tmux does not find %s on its PATH.' % ' and '.join(miss) if ok else 'That did not work.'))
+
+def cmd_tools(yes):
+    miss = missing_tools(TOOLS)
+    for t, (_, what, *_rest) in TOOLS.items():
+        keys = ' '.join(k for k, v in KEY_TOOLS.items() if t in v[0] + v[1])
+        print('%-5s %-13s Ctrl+B %-4s %s' % (t, 'not installed' if t in miss else 'installed', keys, what))
+    if not miss: return
+    cmds, pages = install_plan(miss)
+    print('\nTo install the missing ones:')
+    show_plan(cmds, pages)
+    if not cmds: return
+    if not yes:
+        if not interactive(): return
+        try: yes = input('Install now? [y/N] ').strip().lower() in ('y', 'yes')
+        except (EOFError, KeyboardInterrupt): print()
+        if not yes: return
+    if not install(cmds): raise SystemExit('The install did not finish.')
 
 def cmd_upgrade(target):
     src = source_dir()
@@ -2532,6 +2613,7 @@ def main():
     p.add_argument('--inherit', choices=list(AGENTS), help=argparse.SUPPRESS)   # /ds: the agent it was typed in; also the parent folder
     p.add_argument('--popup', choices=['open', 'new'], help=argparse.SUPPRESS)   # Ctrl+B j and n
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
+    p.add_argument('--tools-for', choices=list(KEY_TOOLS), help=argparse.SUPPRESS)   # a Ctrl+B key whose tool is missing
     p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
     p.add_argument('--session', help=argparse.SUPPRESS)                    # the tmux id of the session to move
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
@@ -2541,6 +2623,9 @@ def main():
 
     if a.popup:
         Popup(a.client, a.popup == 'new').main(); return
+
+    if a.tools_for:
+        tools_popup(a.tools_for); return
 
     if a.move_tab:
         arrange_tabs(move=a.session, step=-1 if a.move_tab == 'left' else 1); return
@@ -2591,6 +2676,9 @@ def main():
         os.execvp('tmux', ['tmux', 'attach-session', ';', 'choose-tree', '-s'])
     if cmd == 'doctor':
         cmd_doctor(a.snapshots_only); return
+    if cmd == 'tools':
+        if args: p.error('tools takes nothing after it: dev-session tools [--yes]')
+        cmd_tools(a.yes); return
     if cmd == 'restore':
         with Lock(): restore()
         return

@@ -108,6 +108,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session machine list` | Registered machines and whether each is reachable |
 | `dev-session upgrade [--machine all]` | Update this machine, and optionally all the others |
 | `dev-session doctor` | Check what's installed |
+| `dev-session tools` | List the [optional tools](#optional-tools) the Ctrl+B keys use, and install the missing ones |
 
 Add `--machine NAME` to run any session command on another machine:
 
@@ -197,7 +198,9 @@ Ctrl+B `F` searches the folders you list in `.tmux.find.conf`, in the folder the
 
 ### Optional tools
 
-A few keys open other programs. Install the ones you want on each machine where you use those keys. Without one, its key just says it is not installed.
+A few keys open other programs. Press a key whose program is missing, and a popup shows how to install it on that machine; `i` installs it and then opens it. Nothing is installed unless you press `i`.
+
+`dev-session tools` lists them all and offers to install the missing ones. Add `--machine NAME` for another machine. It uses Homebrew, or else apt (which may ask for your password); where there is no package, it shows the install page.
 
 | Tool | Keys | macOS | Debian/Ubuntu |
 | --- | --- | --- | --- |

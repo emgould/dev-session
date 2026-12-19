@@ -35,7 +35,7 @@ DEV-SESSION KEYS
   Shift+Enter           New line in Claude Code (Ctrl+J works without setup)
   Cmd+Shift+V           Paste a copied image or Finder files into a session on any machine
 
-  Missing fd, fzf, yazi, glow or vim? See README, "Optional tools".
+  A key whose program is missing offers to install it. "dev-session tools" lists them all.
 
 TMUX KEYS
   Sessions

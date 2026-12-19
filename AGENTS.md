@@ -37,7 +37,7 @@ git -C "$REPO" pull --ff-only 2>/dev/null || git clone https://github.com/emgoul
 
 Keep this folder. Upgrades and new machines are installed from it, so don't use a temp directory.
 
-**2. Install.** Run `bash "$REPO/setup.sh"`. It should end with `Installed.` If `command -v dev-session` finds nothing, ask before adding `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`. Until then, use `~/.local/bin/dev-session`.
+**2. Install.** Run `bash "$REPO/setup.sh"`. The first time, it only shows what it will change and stops. Show the user that list and tell them their own tmux settings stay in force and `dev-session uninstall` undoes it. After they agree, run `bash "$REPO/setup.sh" --yes`. It should end with `Installed.` If it lists keys that the user's own tmux settings replace, or another prefix than Ctrl+B, tell them. If `command -v dev-session` finds nothing, ask before adding `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`. Until then, use `~/.local/bin/dev-session`.
 
 **3. Check.** Run `dev-session doctor`.
 - `tmux`, `git` and `ssh` must be found.
@@ -80,4 +80,5 @@ Ask them to try these and report anything that goes wrong.
 | Remove a session, or start its name fresh | Confirm with the user, then `dev-session rm NAME --yes`. Its files and conversation history are kept; its folder is removed only if it is empty and dev-session made it |
 | Move a session to another machine | Run `dev-session move NAME --to MACHINE </dev/null` (`--to local` for this one). It shows what would be moved and stops. Show the user all of it. A session in the project's main folder moves only its conversation, into the same folder there as it is (its branch there is shown). A session in a worktree takes its Git branch and uncommitted changes along unless you add `--conversation-only`, which continues it in the project's main folder there instead: ask the user which they want. After they confirm, run it again with `--yes --detach` and that choice (`--with-code` or `--conversation-only`). Ignored files such as `.env` never go along. Claude continues its own conversation; Grok gets a transcript in a new conversation. If it refuses, show the user the reason and the command it suggests |
 | Add another machine | `dev-session machine add` lists the machines it can find. Ask which one, the account and a short name, then follow step 4 |
+| Uninstall dev-session | Run `dev-session uninstall </dev/null` (add `--machine M` for another machine). It shows what it would do and stops. Show the user, and after they confirm run it again with `--yes`. Add `--purge` only if they also want the session records and settings gone. If it lists other machines that still have dev-session, ask about those and do them first |
 | Update everything | `dev-session upgrade --machine all` |

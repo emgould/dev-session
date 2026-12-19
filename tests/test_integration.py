@@ -2453,7 +2453,7 @@ class ToolKeys(Env):
         self.start()
         keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         for key, text in (('y', 'yazi'), ('b', 'yazi --client-id 1'), ('v', 'vim'), ('g', 'glow -p'),
-                          ('f', 'tmux-find'), ('F', 'tmux-find --global'), ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
+                          ('f', 'tmux-find'), ('F', 'tmux-find --global'), ('t', 'tmux -L scratch'), ('r', 'dev-session --reload'), ('?', 'keys.txt')):
             self.assertIn(text, keys[key], key)
         for key in 'fFybvgtr?':
             self.assertIn('(Ctrl+B %s)' % key, keys['h'])

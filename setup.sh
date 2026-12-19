@@ -24,10 +24,15 @@ install -m 644 config/tmux.conf "$cfg/tmux.conf"
 install -m 644 config/keys.txt "$cfg/keys.txt"
 install -m 755 bin/dev-session "$HOME/.local/bin/dev-session"
 install -m 755 bin/tmux-find "$HOME/.local/bin/tmux-find"
-# /dev-session and /ds for Claude Code and Grok (Grok also reads ~/.claude/skills).
-# A skill of the same name that we did not install is left alone.
-for s in dev-session ds; do
- f="$HOME/.claude/skills/$s/SKILL.md"
+# /dev-session and /ds for Claude Code and Grok (Grok also reads ~/.claude/skills), and as
+# prompt templates for Pi if its folder exists.
+# A skill or template of the same name that we did not install is left alone.
+pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+for f in "$HOME"/.claude/skills/{dev-session,ds}/SKILL.md "$pi"/prompts/{dev-session,ds}.md; do
+ case "$f" in
+ "$pi"/*) [ -d "$pi" ] || continue; s="$(basename "$f" .md)" ;;
+ *) s="$(basename "$(dirname "$f")")" ;;
+ esac
  if [ -e "$f" ] && ! grep -qx '# /dev-session' "$f"; then
   echo "Skipped /$s: $f exists and is not ours"; continue
  fi

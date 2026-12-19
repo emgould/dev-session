@@ -17,7 +17,7 @@ Everyone taking part agrees to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 bin/dev-session            the CLI (one Python file, standard library only)
 config/tmux.conf           keys, menu and footer
 platform/restore_hook.py   launchd / systemd hook that restores sessions at login
-skills/dev-session/        the /dev-session and /ds commands for Claude Code and Grok
+skills/dev-session/        the /dev-session and /ds commands for Claude Code, Grok and Pi
 setup.sh                   installer
 tests/test_integration.py  integration tests (CI on macOS and Linux)
 AGENTS.md                  setup instructions for AI agents (CLAUDE.md points to it)
@@ -47,13 +47,19 @@ The tests use a throwaway home folder and tmux socket, so they never touch your 
 
 ## Adding an agent (Codex, Gemini, …)
 
-Agents live in `bin/dev-session`. Each needs:
+Everything about an agent is in one class in `bin/dev-session`, beside `Claude`, `Grok` and `Pi`:
 
-1. a flag (`--claude`, `--grok`) and the places that turn flags into an agent name;
-2. `agent_argv`: how to start it with a caller-chosen conversation ID, and how to resume that conversation;
-3. `conversation_exists`: where the agent saves conversations, so a restart resumes instead of starting fresh;
-4. `cmd_doctor`: so `doctor` reports whether it's installed;
-5. a stub in the tests' `STUBS` and tests for start, resume after a reboot, and `--wt`.
+1. Write the class. The comments in `Agent` say what each method returns:
+   - `start` and `resume`: the command that starts a conversation with the ID it is given, and the one that continues it;
+   - `saved`: whether the agent has saved that conversation, so a restart resumes instead of starting fresh;
+   - `turns`: the conversation as text, for `switch-agent`. Only read the agent's files;
+   - `with_prompt`, if a first message isn't simply the last argument;
+   - `copies_files` with its methods, only if a copy of the agent's saved conversation can be continued on another machine. Without it, `move` hands over a transcript.
+2. Add it to `AGENTS`. Its `--NAME` option, `doctor`, `--inherit`, `adopt`, `switch-agent` and `move` come from there. Add an example to `EXAMPLES`.
+3. If its installer uses a folder that SSH commands don't have on `PATH`, add that beside `~/.local/bin` at the top of the file.
+4. `/ds`: name it in `skills/dev-session/SKILL.md`, and if it doesn't read `~/.claude/skills`, have `setup.sh` install the skill where it does.
+5. Add a stub to the tests' `STUBS` that takes the options you use as the real one does, and tests for start, resume after a stop and a reboot, a conversation that was never saved, `switch-agent` both ways, and `move`.
+6. Name it in the README, AGENTS.md and the usage text.
 
 If the agent can't take a conversation ID at launch, say so in the issue first; resuming after a reboot depends on it.
 

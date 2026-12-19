@@ -2,7 +2,7 @@
 """dev-session: persistent tmux sessions for shells and coding agents.
 
   dev-session                      pick a session and attach
-  dev-session NAME [--claude|--grok|--terminal] [--folder DIR] [--machine M]
+  dev-session NAME [--claude|--grok|--pi|--terminal] [--folder DIR] [--machine M]
                                    start, attach to, or bring back a session
   dev-session NAME --wt WT         new session WT in a git worktree beside NAME's folder
   dev-session NAME --wt [--folder DIR]
@@ -47,9 +47,9 @@ TAB_POS = '@dev-session-tab-pos'                       # tmux option on every se
 # resolve; '=NAME:' is the exact-match form that works for every command.
 SSH_OPTS = ['-o', 'ConnectTimeout=8']
 # SSH commands skip the shell profile that puts Homebrew (tmux, on macOS) and
-# ~/.local/bin (where the agent installers put claude, grok and others) on PATH.
+# ~/.local/bin and ~/.pi/agent/bin (where the agent installers put claude, grok, pi and others) on PATH.
 _path = os.environ.get('PATH', '').split(os.pathsep)
-_extra = (['/opt/homebrew/bin', '/usr/local/bin'] if sys.platform == 'darwin' else []) + [str(H / '.local/bin')]
+_extra = (['/opt/homebrew/bin', '/usr/local/bin'] if sys.platform == 'darwin' else []) + [str(H / '.local/bin'), str(H / '.pi/agent/bin')]
 os.environ['PATH'] = os.pathsep.join(_path + [b for b in _extra if b not in _path and os.path.isdir(b)])
 
 
@@ -67,6 +67,15 @@ def tmux_out(*args):
 
 def exists(n):
     return tmux_ok('has-session', '-t', '=' + n)
+
+def pane_pids(n):
+    return [int(x) for x in tmux_out('list-panes', '-s', '-t', '=' + n, '-F', '#{pane_pid}').split()]
+
+def alive(pid):
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    except PermissionError: pass
+    return True
 
 def waiting(n):
     return tmux_out('show-options', '-t', '=' + n + ':', '-qv', WAITING).strip() == '1'
@@ -137,7 +146,7 @@ def check_new_name(n, a, where):
              else 'There is no session named %s.' % n]
     lines += ['Did you mean: dev-session %s' % c for c in cmds]
     lines += ['Did you mean: dev-session %s%s' % (h, '   (on %s)' % at[h] if at[h] else '') for h in hits]
-    lines.append('To start a new session named %s anyway, add --claude, --grok, --terminal or --folder DIR.' % n)
+    lines.append('To start a new session named %s anyway, add %s, --terminal or --folder DIR.' % (n, ', '.join('--' + k for k in AGENTS)))
     raise SystemExit('\n'.join(lines))
 
 def machine_named(name, ms):
@@ -242,13 +251,20 @@ class Agent:
     # copies_files and has the two methods below. Any other agent is moved with a transcript (turns),
     # which it is given in a new conversation there, as switch-agent does.
     copies_files = False
+    # An agent whose conversation belongs to its folder, so that the copy is continued there as a new conversation
+    # with an ID of its own, also sets forks and has the method fork.
+    forks = False
 
     def files(self, cid):
         """The saved copies of conversation cid, newest first (only if copies_files)."""
         raise NotImplementedError
 
     def files_folder(self, cwd):
-        """The folder the agent keeps the conversations of a session in cwd in (only if copies_files)."""
+        """The folder the agent keeps the conversations of a session in cwd in (only if copies_files, without forks)."""
+        raise NotImplementedError
+
+    def fork(self, n, path, cwd, new):
+        """Make conversation new, for session n in cwd, from the copied file path (only if forks)."""
         raise NotImplementedError
 
 
@@ -256,6 +272,38 @@ def brief(text, width=100):
     """The first line of text, at most width characters."""
     line = next((x.strip() for x in str(text).splitlines() if x.strip()), '')
     return line if len(line) <= width else line[:width - 1] + '…'
+
+def tool_line(name, args):
+    """A tool call as one line: its name and what it is about."""
+    args = args if isinstance(args, dict) else {}
+    what = next((args[k] for k in ('command', 'file_path', 'path', 'pattern', 'url', 'query', 'prompt', 'skill')
+                 if isinstance(args.get(k), str)), '')
+    return '%s: %s' % (name, brief(what, 120)) if what else name
+
+class Turns:
+    """Puts together what Agent.turns returns, in out."""
+    def __init__(self):
+        self.out, self.calls = [], {}               # calls: tool call id -> its line in out
+
+    def add(self, role, text):
+        if not text: return
+        if self.out and self.out[-1]['role'] == role: self.out[-1]['text'] += ('\n' if role == 'tools' else '\n\n') + text
+        else: self.out.append(dict(role=role, text=text))
+
+    def call(self, key, name, args):
+        self.add('tools', tool_line(name, args))
+        self.calls[key] = (len(self.out) - 1, self.out[-1]['text'].count('\n'))
+
+    def result(self, key, content, error):
+        """Put the first line of a tool's result behind its call."""
+        if key not in self.calls: return
+        i, k = self.calls.pop(key)
+        if isinstance(content, list): content = ' '.join(str(x.get('text', '')) for x in content if isinstance(x, dict))
+        text = brief(content or '', 100)
+        if text:
+            lines = self.out[i]['text'].split('\n')
+            lines[k] += ' → ' + ('error: ' if error else '') + text
+            self.out[i]['text'] = '\n'.join(lines)
 
 class Claude(Agent):
     name, label = 'claude', 'Claude Code'
@@ -274,13 +322,6 @@ class Claude(Agent):
         return ['claude', '--name', n, '--session-id', cid]
 
     @staticmethod
-    def tool_line(name, args):
-        args = args if isinstance(args, dict) else {}
-        what = next((args[k] for k in ('command', 'file_path', 'path', 'pattern', 'url', 'query', 'prompt', 'skill')
-                     if isinstance(args.get(k), str)), '')
-        return '%s: %s' % (name, brief(what, 120)) if what else name
-
-    @staticmethod
     def user_text(text):
         """What the person typed: a slash command as /NAME ARGS, nothing for text the agent added itself."""
         cmd = re.search(r'<command-name>(.*?)</command-name>', text, re.S)
@@ -294,11 +335,7 @@ class Claude(Agent):
     def turns(self, cid):
         files = sorted((H / '.claude/projects').glob('*/' + cid + '.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True)
         if not files: return None
-        out, tools = [], {}                         # tools: tool_use id -> its line in out
-        def add(role, text):
-            if not text: return
-            if out and out[-1]['role'] == role: out[-1]['text'] += ('\n' if role == 'tools' else '\n\n') + text
-            else: out.append(dict(role=role, text=text))
+        t = Turns()
         with files[0].open(encoding='utf-8', errors='replace') as f:
             for line in f:
                 try: d = json.loads(line)
@@ -309,21 +346,11 @@ class Claude(Agent):
                 for b in blocks:
                     if not isinstance(b, dict): continue
                     if b.get('type') == 'text':
-                        add('user' if d['type'] == 'user' else 'assistant',
-                            self.user_text(b.get('text', '')) if d['type'] == 'user' else b.get('text', '').strip())
-                    elif b.get('type') == 'tool_use':
-                        add('tools', self.tool_line(b.get('name', 'tool'), b.get('input')))
-                        tools[b.get('id')] = (len(out) - 1, out[-1]['text'].count('\n'))
-                    elif b.get('type') == 'tool_result' and b.get('tool_use_id') in tools:
-                        i, k = tools.pop(b['tool_use_id'])
-                        r = b.get('content')
-                        if isinstance(r, list): r = ' '.join(x.get('text', '') for x in r if isinstance(x, dict))
-                        r = brief(r, 100)
-                        if r:
-                            lines = out[i]['text'].split('\n')
-                            lines[k] += ' → ' + ('error: ' if b.get('is_error') else '') + r
-                            out[i]['text'] = '\n'.join(lines)
-        return out
+                        t.add('user' if d['type'] == 'user' else 'assistant',
+                              self.user_text(b.get('text', '')) if d['type'] == 'user' else b.get('text', '').strip())
+                    elif b.get('type') == 'tool_use': t.call(b.get('id'), b.get('name', 'tool'), b.get('input'))
+                    elif b.get('type') == 'tool_result': t.result(b.get('tool_use_id'), b.get('content'), b.get('is_error'))
+        return t.out
 
 class Grok(Agent):
     name, label = 'grok', 'Grok'
@@ -356,14 +383,127 @@ class Grok(Agent):
             if t['role'] == 'tools': t['text'] = '\n'.join(x[2:] if x.startswith('- ') else x for x in t['text'].splitlines())
         return [t for t in out if t['text']]
 
-AGENTS = {a.name: a for a in (Claude(), Grok())}
+class Pi(Agent):
+    name, label = 'pi', 'Pi'
+    copies_files = True
+    forks = True                            # a saved conversation records its folder for good; pi forks it into another one
+
+    @staticmethod
+    def home():
+        return pathlib.Path(os.environ.get('PI_CODING_AGENT_DIR') or H / '.pi/agent').expanduser()
+
+    def folders(self):
+        """Where pi may have saved conversations: sessions/FOLDER, or the folder set in PI_CODING_AGENT_SESSION_DIR or as
+        sessionDir in its settings or the project's, which can be relative to the folder pi runs in."""
+        def setting(f):
+            try: return json.loads(f.read_text(encoding='utf-8'))['sessionDir']
+            except (OSError, ValueError, KeyError, TypeError): return None
+        out = list((self.home() / 'sessions').glob('*'))
+        everywhere = [os.environ.get('PI_CODING_AGENT_SESSION_DIR'), setting(self.home() / 'settings.json')]
+        for cwd in {str(H), *(v['cwd'] for v in records().values())}:
+            out += [pathlib.Path(cwd, pathlib.Path(d).expanduser()) for d in (*everywhere, setting(pathlib.Path(cwd, '.pi/settings.json')))
+                    if d and isinstance(d, str)]
+        return dict.fromkeys(out)
+
+    def files(self, cid):
+        def holds(f):
+            """Only a file that starts with this header is one pi opens."""
+            try:
+                with f.open(encoding='utf-8', errors='replace') as x: d = json.loads(next(x, ''))
+                return d['type'] == 'session' and d['id'] == cid
+            except (OSError, ValueError, KeyError, TypeError): return False
+        found = [f for d in self.folders() for f in d.glob('*_' + glob.escape(cid) + '.jsonl') if holds(f)]
+        return sorted(found, key=lambda f: f.stat().st_mtime, reverse=True)
+
+    def saved(self, cid):
+        return bool(self.files(cid))                        # pi writes the file with the first message
+
+    def start(self, n, cid):
+        return ['pi', '--name', n, '--session-id', cid]     # continues cid if it is this folder's after all
+
+    def resume(self, cid):
+        # By its file: with --session-id, pi starts an empty conversation if cid is not one of the folder it runs in.
+        return ['pi', '--session', str(next(iter(self.files(cid)), cid))]
+
+    def with_prompt(self, argv, prompt):
+        return [*argv, '--', ' ' + prompt if prompt.startswith('@') else prompt]       # @ is a file, also after --
+
+    def fork(self, n, path, cwd, new):
+        # Without a message pi makes the copy and exits; no model is asked. The exit code also says whether
+        # there is a model to use, so look for the copy.
+        try:
+            r = subprocess.run(['pi', '--mode', 'json', '--offline', '--no-extensions', '--fork', str(path), '--session-id', new, '--name', n],
+                               cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e: raise SystemExit('pi could not copy the conversation: %s' % e) from None
+        if r.returncode and not self.saved(new):
+            raise SystemExit('pi could not copy the conversation: %s' % (r.stderr.strip() or 'it gave no reason'))
+
+    @staticmethod
+    def user_text(text):
+        """What the person typed: for a skill or our own /ds, which pi saves in full, the command."""
+        skill = re.match(r'<skill name="([^"]+)" location="[^"]*">\n.*?\n</skill>(?:\n\n(.+))?$', text, re.S)
+        if skill: return ('/skill:%s %s' % (skill[1], skill[2] or '')).strip()
+        ours = re.match(r'\s*# /dev-session\n.*?with these arguments: `(.*?)`\n', text, re.S)
+        return ('/dev-session ' + ours[1]).strip() if ours else text.strip()
+
+    @staticmethod
+    def branch(path):
+        """The entries of the conversation's active branch, oldest first. The file is a tree: each entry names its
+        parent, and the last one is where the conversation is."""
+        entries, at = [], {}
+        with path.open(encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try: d = json.loads(line)
+                except ValueError: continue
+                if not isinstance(d, dict) or d.get('type') == 'session': continue
+                if isinstance(d.get('id'), str): at[d['id']] = len(entries)
+                entries.append(d)
+        out, i = [], len(entries) - 1
+        while i >= 0:
+            out.append(entries[i])
+            parent = entries[i].get('parentId', '')
+            if parent is None: break                        # the start
+            # The entry before it, if the parent is not there: a broken line, or a file from before pi had branches.
+            i = min(at.get(parent, i - 1) if isinstance(parent, str) else i - 1, i - 1)
+        return out[::-1]
+
+    def turns(self, cid):
+        path = next(iter(self.files(cid)), None)
+        if not path: return None
+        t = Turns()
+        for d in self.branch(path):
+            # A compaction only changes what the model sees: the messages it sums up are still on the branch.
+            if d.get('type') == 'branch_summary': t.add('assistant', '(Summary of another branch of the conversation) %s' % d.get('summary', ''))
+            m = d.get('message')
+            if d.get('type') != 'message' or not isinstance(m, dict): continue
+            role, content = m.get('role'), m.get('content')
+            if role == 'toolResult': t.result(m.get('toolCallId'), content, m.get('isError'))
+            elif role == 'bashExecution' and not m.get('excludeFromContext'):       # a ! command the person ran
+                t.call(None, '!', dict(command=m.get('command')))
+                t.result(None, m.get('output'), m.get('exitCode'))
+            elif role in ('user', 'assistant'):
+                blocks = [dict(type='text', text=content)] if isinstance(content, str) else content if isinstance(content, list) else []
+                for b in blocks:
+                    if not isinstance(b, dict): continue
+                    if b.get('type') == 'text':
+                        text = str(b.get('text', ''))
+                        t.add(role, self.user_text(text) if role == 'user' else text.strip())
+                    elif b.get('type') == 'toolCall': t.call(b.get('id'), b.get('name', 'tool'), b.get('arguments'))
+        return t.out
+
+AGENTS = {a.name: a for a in (Claude(), Grok(), Pi())}
 
 def conversation_exists(agent, cid):
     """True once the agent has saved the conversation, so it can be resumed."""
     return AGENTS[agent].saved(cid)
 
 def agent_argv(n, v):
-    """Command that starts (or continues) the session's program."""
+    """Command that starts (or continues) the session's program. With its full path: a tmux server
+    that was started before the agent was installed may not have its folder on PATH."""
+    argv = program(n, v)
+    return [shutil.which(argv[0]) or argv[0], *argv[1:]]
+
+def program(n, v):
     agent, cid = v['agent'], v.get('conversation_id')
     if agent == 'shell':
         return shell_argv()
@@ -747,9 +887,7 @@ def handover(n, target):
     tmux_ok('respawn-pane', '-k', '-t', t, "printf 'Switching to %s...\\n'; exec sleep 86400" % AGENTS[target].label)
     gone = time.monotonic() + 15
     while live and old.isdigit() and time.monotonic() < gone:
-        try: os.kill(int(old), 0)
-        except ProcessLookupError: break
-        except PermissionError: break
+        if not alive(int(old)): break
         time.sleep(0.05)
     try:
         segs = list(v.get('segments', []))
@@ -1356,6 +1494,7 @@ def cmd_upgrade(target):
 EXAMPLES = {   # option: [(command, note)]
     '--claude': [('dev-session api --claude --folder api', '')],
     '--grok': [('dev-session api --grok --folder api', '')],
+    '--pi': [('dev-session api --pi --folder api', '')],
     '--folder': [('dev-session api --claude --folder api', 'DIR is relative to the project folder, or a full path')],
     '--wt': [('dev-session api --wt web-test', 'new session web-test in a worktree of session api'),
              ('dev-session web-test --wt --folder api', 'new session web-test in a worktree of the api folder')],
@@ -1384,7 +1523,7 @@ class Parser(argparse.ArgumentParser):
                     out.append('Did you mean %s instead of %s?' % (guess, word))
                     named.append(guess)
         if 'not allowed with argument' in message:
-            out.append('Choose one: --claude, --grok or --terminal.')
+            out.append('Choose one: %s or --terminal.' % ', '.join('--' + k for k in AGENTS))
         examples = [e for o in dict.fromkeys(named) for e in EXAMPLES.get(o, [])]
         if examples:
             width = max(len(c) for c, _ in examples) + 3
@@ -1657,8 +1796,9 @@ def paste():
 # when it runs on the other machine, so until then it can always be continued where it was.
 # The code goes along only from a worktree, and only if asked (or without a terminal): a session in a
 # project's main folder continues in that folder on the other machine as it is there.
-# The conversation goes as the agent's own files if the agent has copies_files (Claude), else as a
-# transcript that a new conversation there is given (see the Agent class).
+# The conversation goes as the agent's own files if the agent has copies_files (Claude, and Pi, which
+# continues them as a new conversation), else as a transcript that a new conversation there is given
+# (see the Agent class).
 MOVE_MARK = b'dev-session-move:'
 CANCELLED = D / '.move-cancelled'                      # the last move that was given up
 MOVED = D / '.moved'                                   # per folder a session moved away from: the code it was left with
@@ -1824,7 +1964,7 @@ def move_look(q, _):
     if info and info['linked']:                                   # only a worktree can take its code along
         try: code = session_code(info['top'])
         except SystemExit as e: error = str(e)                    # matters only if the code goes
-    return dict(cwd=str(cwd), rel=below_root(top), sub=os.path.relpath(os.path.realpath(cwd), os.path.realpath(top)), cid=cid,
+    return dict(cwd=str(cwd), rel=below_root(top), sub=os.path.relpath(os.path.realpath(cwd), os.path.realpath(top)), cid=cid, past=v.get('past', []),
                 agent=agent.name, live=exists(n), saved=saved, git=info, state=info and folder_state(top), code=code, code_error=error,
                 changes=bool(code and has_changes(top, code)))
 
@@ -1854,7 +1994,9 @@ def code_target(q, folder):
                                 'switch ' + shlex.quote(branch) if c['branch'] else 'switch --detach ' + c['commit'][:9],
                                 own_worktree(q, folder), as_it_is(q)))
         f = moved_file(folder)
-        ours = f.exists() and json.loads(f.read_text()) == left_code(s, q['cid'])          # as this session left it
+        left = json.loads(f.read_text()) if f.exists() else {}
+        # As this session left it, maybe under an ID it had before: a move can give it a new conversation.
+        ours = left.get('cid') in (q['cid'], *q.get('past', [])) and left == left_code(s, left['cid'])
         if not ours and s['tracked']:
             raise SystemExit('There are uncommitted changes in %s on %s: %s. Moving the code of %s there would overwrite them.\n'
                              'Commit or stash them there first: git -C %s stash\n%s'
@@ -1907,14 +2049,15 @@ def move_check(q, _):
                          % (n, os.uname().nodename, '' if exists(n) else ' (not running)', n, q['on'], n, q['on']))
     check_executable([agent.name])
     folder = move_folder(q); cwd = target_cwd(q, folder)
-    if agent.copies_files: agent.files_folder(cwd)
+    own = agent.copies_files and not agent.forks                  # the files go in its folder, under the same ID
+    if own: agent.files_folder(cwd)
     old = code_target(q, folder) if q['code'] else None
     have = git_do(old['repo'], 'for-each-ref', '--sort=-committerdate', '--count=300', '--format=%(objectname)', 'refs/heads', 'refs/remotes').split() if old else []
     there = None
     if not q['code']:                                             # it continues there as the folder is: say what that is
         there = dict(state=folder_state(cwd), others=[k for k, v in records().items()
                                                       if exists(k) and os.path.isdir(v['cwd']) and within(pathlib.Path(v['cwd']), folder)])
-    return dict(cwd=str(cwd), copies=saved_copies(agent, q['cid']) if agent.copies_files else [], old=old, have=have, there=there)
+    return dict(cwd=str(cwd), copies=saved_copies(agent, q['cid']) if own else [], old=old, have=have, there=there)
 
 def saved_copies(agent, cid):
     out = []
@@ -1995,11 +2138,12 @@ def move_send(q, _):
     with Lock():
         v = load(n)
         if not v or v.get('conversation_id') != cid: raise SystemExit('%s changed in the meantime.' % n)
+        pids = pane_pids(n)
         if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
         arrange_tabs()
-    # The agent may still be writing its last lines.
+    # The agent may still be writing its last lines. Pi hides its arguments, so look at the processes too.
     deadline = time.monotonic() + 15
-    while conversation_open(cid):
+    while conversation_open(cid) or any(alive(p) for p in pids):
         if time.monotonic() > deadline: raise SystemExit('%s still has the conversation open.' % agent.label)
         time.sleep(0.1)
     f, code = tempfile.TemporaryFile(), None
@@ -2012,7 +2156,7 @@ def move_send(q, _):
             if path:
                 tar.add(path, cid + '.jsonl')
                 extra = path.with_suffix('')                      # subagents and long tool results, if any
-                if extra.is_dir(): tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
+                if extra.is_dir() and not agent.forks: tar.add(extra, cid, filter=lambda i: i if i.isfile() or i.isdir() else None)
         else:
             parts = said(v)
             if agent.saved(cid) and agent.turns(cid) is None: raise SystemExit('The %s conversation could not be read.' % agent.label)
@@ -2133,7 +2277,7 @@ def move_receive(q, stdin):
             for p in reversed(paths):
                 try: p.rmdir()
                 except OSError: pass
-        if agent.copies_files:
+        if agent.copies_files and not agent.forks:
             project = agent.files_folder(cwd)
             made = private_folders(project)
             undo.append(lambda: drop_folders(made))
@@ -2144,13 +2288,19 @@ def move_receive(q, stdin):
         try:
             files = [x for x in unpack(f, cid, tmp, agent.copies_files) if x not in (PACK, TURNS)]
             main = cid + '.jsonl'
-            if agent.copies_files and files and not all(older_copy(s, sha, tmp / main) for s, sha in saved_copies(agent, cid)):
+            if agent.copies_files and not agent.forks and files and not all(older_copy(s, sha, tmp / main) for s, sha in saved_copies(agent, cid)):
                 raise SystemExit('A different copy of this conversation is already on %s.' % os.uname().nodename)
             old = put_code(q, folder, tmp / PACK, undo) if q['code'] else None
             below = private_folders(cwd, 0o777)                   # a subfolder with only ignored files did not come along
             undo.append(lambda: drop_folders(below))
             prompt = None
-            if agent.copies_files:
+            if agent.forks:
+                v = dict(fresh_record(agent.name, cwd), move=q['token'])
+                if files:
+                    new = v['conversation_id']
+                    undo.append(lambda: [x.unlink() for x in agent.files(new)])
+                    agent.fork(n, tmp / main, cwd, new)
+            elif agent.copies_files:
                 for name in sorted(files, key=lambda x: x == main):                  # the conversation itself last
                     to = project / name
                     made += private_folders(to.parent)
@@ -2175,11 +2325,13 @@ def move_receive(q, stdin):
                               'Read all of it, then the files you need. Reply with a short summary of where things stand, and wait for my '
                               'next instruction.' % (MOVE_HANDOFF, n, q['from'], path))
             new = v['conversation_id']
+            if new != cid: v['past'] = [*q.get('past', []), cid][-50:]    # see code_target
             def close():
                 if (load(n) or {}).get('move') == q['token']: record(n).unlink()
+                pids = pane_pids(n)
                 if exists(n): tmux_ok('kill-session', '-t', '=' + n)
                 deadline = time.monotonic() + 15
-                while conversation_open(new) and time.monotonic() < deadline: time.sleep(0.1)
+                while (conversation_open(new) or any(alive(p) for p in pids)) and time.monotonic() < deadline: time.sleep(0.1)
                 arrange_tabs()
             undo.append(close)
             open_session(n, argparse.Namespace(terminal=False), v, prompt)
@@ -2319,7 +2471,7 @@ def move(n, a):
         with_code = choose_code(n, a, look, there)
         if with_code and look['code_error']: raise SystemExit(look['code_error'])
         folder = a.folder or (look['rel'] if with_code or not (info and info['linked']) else info['main'])
-        q.update(cid=look['cid'], agent=look['agent'], folder=folder, sub=look['sub'], code=look['code'] if with_code else None, git=bool(info))
+        q.update(cid=look['cid'], past=look.get('past', []), agent=look['agent'], folder=folder, sub=look['sub'], code=look['code'] if with_code else None, git=bool(info))
         if q['folder'] is None:
             raise SystemExit("%s is in %s, outside the project folder, so it isn't known where it goes on %s. Say where:\n%s"
                              % (n, info['top'] if info and not with_code and info['linked'] else look['cwd'], there, move_hint(q, folder='DIR')))
@@ -2343,6 +2495,7 @@ def move(n, a):
     else: print('Note: the folder is not a Git project, so only the conversation is moved, not the files.')
     for k in (check['there'] or {}).get('others', []): print('Note: %s is also working in %s on %s.' % (k, check['cwd'], there))
     if not look['saved']: print('Note: no saved conversation was found, so %s starts a new one there.' % agent.label)
+    elif agent.forks: print('Note: %s continues a full copy of the conversation there, as a new conversation with its own ID.' % agent.label)
     elif not agent.copies_files:
         print('Note: %s gets a transcript of the conversation, not its internal state: it continues in a new %s conversation '
               'there, which starts by reading the transcript.' % (agent.label, agent.label))
@@ -2731,7 +2884,7 @@ def main():
             v['conversation_id'] = a.id; save(args[0], v)
         return
     if cmd == 'adopt':
-        if len(args) != 1: p.error('adopt needs one session name: dev-session adopt NAME [--claude|--grok] [--id ID]')
+        if len(args) != 1: p.error('adopt needs one session name: dev-session adopt NAME [%s] [--id ID]' % '|'.join('--' + k for k in AGENTS))
         n = args[0]; valid(n)
         with Lock():
             if not exists(n): raise SystemExit('Session not running: ' + n)

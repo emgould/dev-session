@@ -2285,6 +2285,9 @@ class ToolKeys(Env):
         def opt(*a): return self.tmux('show-options', '-v', *a).stdout.strip()
         self.assertIn(opt('-s', 'default-terminal'), ('tmux-256color', 'screen-256color'))
         self.assertEqual((opt('-g', 'base-index'), opt('-gw', 'pane-base-index'), opt('-s', 'exit-empty'), opt('-s', 'set-clipboard'), opt('-s', 'extended-keys')), ('1', '1', 'off', 'on', 'on'))
+        # tmux 3.5 and later have the option; older ones load the config without it, and without an error.
+        self.assertIn(self.tmux('show-options', '-sqv', 'extended-keys-format').stdout.strip(), ('csi-u', ''))
+        r = self.tmux('source-file', str(ROOT / 'config/tmux.conf')); self.assertEqual((r.returncode, r.stderr), (0, ''))
         for table in ('copy-mode', 'copy-mode-vi'):
             self.assertIn('copy-selection-and-cancel', self.tmux('list-keys', '-T', table, 'MouseDragEnd1Pane').stdout)
         self.tmux('source-file', str(ROOT / 'config/tmux.conf'))     # reloading doesn't add the same entries again

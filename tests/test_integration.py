@@ -195,7 +195,7 @@ class Env(unittest.TestCase):
 
     def install(self):
         origin, work = self.checkout()
-        self.sh('bash', str(work / 'setup.sh'))
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
         return origin, work, self.home / '.local/bin/dev-session'
 
     def push_change(self, origin, text):
@@ -1996,10 +1996,10 @@ class InstallUpgrade(Env):
         if sys.platform == 'darwin':
             agents = self.home / 'Library/LaunchAgents'; agents.mkdir(parents=True)
             (agents / 'com.tmux-session-manager.backup.plist').write_text('old')   # from earlier versions
-        self.sh('bash', str(work / 'setup.sh'))
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
         self.sh('bash', str(work / 'setup.sh'))
         conf = (self.home / '.tmux.conf').read_text()
-        self.assertTrue(conf.startswith('set -g history-limit 5000\n'))
+        self.assertTrue(conf.endswith('<<<\nset -g history-limit 5000\n'), conf)   # dev-session's lines first, so the user's win
         self.assertEqual(conf.count('tmux-session-manager/tmux.conf"'), 1)
         self.assertEqual(len(list(self.home.glob('.tmux.conf.backup.*'))), 1)
         if sys.platform == 'darwin':
@@ -2012,7 +2012,7 @@ class InstallUpgrade(Env):
     def test_setup_installs_slash_command_skills(self):
         _, work = self.checkout()
         skills = self.home / '.claude/skills'
-        self.sh('bash', str(work / 'setup.sh'))
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
         self.sh('bash', str(work / 'setup.sh'))
         src = (work / 'skills/dev-session/SKILL.md').read_text()
         self.assertEqual((skills / 'dev-session/SKILL.md').read_text(), src)
@@ -2029,6 +2029,7 @@ class InstallUpgrade(Env):
         r = subprocess.run(['bash', str(work / 'setup.sh'), '--enable-scheduling'], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.home / '.local/bin/dev-session').exists())
+        self.assertIn('unknown option --enable-scheduling', r.stdout)
 
     def test_upgrade_fast_forwards_and_keeps_sessions(self):
         origin, work, exe = self.install()
@@ -2067,6 +2068,309 @@ class InstallUpgrade(Env):
         out = self.ds('doctor').stdout
         self.assertIn('WARNING: other tmux snapshot', out)
         self.assertIn('tmux-resurrect', out)
+
+
+class Uninstall(MachineHelpers):
+    """Install, try, uninstall: the user's tmux setup is as before, in the files and in the running server."""
+    CONF = r"""# my tmux
+unbind C-b
+set -g prefix C-a
+bind C-a send-prefix
+bind h select-pane -L
+bind -n C-S-Left previous-window
+set -g base-index 5
+set -g mouse off
+set -g status-position top
+set -g status-style bg=red
+set -g status-right "me #S"
+set -ga status-right " | $HOME"
+set -as terminal-features ",xterm-256color:RGB"
+set -ga update-environment MY_VAR
+set -g @mine 'a "b" c'
+set-hook -ga after-new-window 'display-message "new #{window_id}"'
+"""
+    def setUp(self):
+        super().setUp()
+        self.conf = self.home / '.tmux.conf'
+        self.cfg = self.home / '.config/tmux-session-manager'
+        (self.cfg / 'dev_root').unlink(); self.cfg.rmdir(); self.cfg.parent.rmdir()     # nothing from dev-session yet
+        self.exe = self.home / '.local/bin/dev-session'
+
+    def setup_sh(self, work, *args, ok=True, **kw):
+        r = subprocess.run(['bash', str(work / 'setup.sh'), *args], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+        if ok and r.returncode: self.fail(r.stdout + r.stderr)
+        return r
+
+    def first_install(self, *args):
+        if not hasattr(self, 'work'): _, self.work = self.checkout()
+        return self.setup_sh(self.work, '--yes', *args).stdout
+
+    def uninstall(self, *args):
+        return self.ds('uninstall', '--yes', *args, exe=self.exe).stdout
+
+    def start_server(self):
+        """The user's own tmux, with a session and a program in it."""
+        r = self.tmux('new-session', '-d', '-s', 'work', 'exec sleep 600'); self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def server(self):
+        """Everything the running server has set."""
+        out = {' '.join(c): self.tmux(*c).stdout for c in (
+            ('show-options', '-s'), ('show-options', '-g'), ('show-options', '-gw'), ('show-hooks', '-g'), ('show-hooks', '-gw'),
+            ('list-keys',), ('list-keys', '-N', '-T', 'prefix'), ('show-options', '-t', 'work:'), ('show-options', '-p', '-t', 'work:'),
+            ('show-options', '-w', '-t', 'work:'), ('list-panes', '-a', '-F', '#{session_name} #{pane_id} #{pane_pid} #{pane_dead}'))}
+        self.assertIn('work %', out['list-panes -a -F #{session_name} #{pane_id} #{pane_pid} #{pane_dead}'])
+        return out
+
+    def files(self):
+        """{path: what is there}, for everything in the home folder."""
+        return {str(p.relative_to(self.home)): ('link', os.readlink(p)) if p.is_symlink() else 'folder' if p.is_dir() else (p.read_bytes(), p.stat().st_mode)
+                for p in sorted(self.home.rglob('*'))}
+
+    def assert_same(self, now, before):
+        for k in {**before, **now}:
+            with self.subTest(k): self.assertEqual(now.get(k), before.get(k))
+
+    def set_option(self, *a): return self.tmux('show-options', '-v', *a).stdout.strip()
+
+    def old_install(self, conf):
+        """What setup.sh left before it kept installed.json: its lines below the user's, and a backup."""
+        self.first_install()
+        (self.cfg / 'installed.json').unlink()
+        if conf is not None: self.conf.write_text(conf)
+        else: self.conf.write_text('')                       # it made an empty file first
+        for p in self.home.glob('.tmux.conf.backup.*'): p.unlink()
+        shutil.copy(self.conf, self.home / '.tmux.conf.backup.1700000000')
+        with self.conf.open('a') as f:
+            f.write('\nsource-file "%s/tmux.conf"\nsource-file "%s/local.tmux.conf"\n' % (self.cfg, self.cfg))
+
+    def test_round_trip_leaves_files_and_running_tmux_as_they_were(self):
+        self.conf.write_text(self.CONF)
+        self.start_server()
+        files, server = self.files(), self.server()
+        out = self.first_install()
+        self.assertIn('Your own tmux settings replace these dev-session keys: ', out)
+        self.assertRegex(out, r'replace these dev-session keys: .*Ctrl\+B h\b'); self.assertIn('Ctrl+Shift+Left', out)
+        self.assertNotIn('Ctrl+B j', out)
+        self.assertIn('Your tmux prefix is C-a: press that where dev-session says Ctrl+B.', out)
+        # The user's settings win, the rest is dev-session's.
+        self.assertEqual([self.set_option('-g', k) for k in ('prefix', 'base-index', 'status-position', 'status')], ['C-a', '5', 'top', '2'])
+        self.assertIn('select-pane -L', self.tmux('list-keys', '-T', 'prefix', 'h').stdout)
+        self.assertIn('dev-session --popup open', self.tmux('list-keys', '-T', 'prefix', 'j').stdout)
+        self.ds('api', '--folder', str(self.dev), '--detach', exe=self.exe)
+        self.assertIn('@dev-session-tab-pos', self.tmux('show-options', '-t', 'work:').stdout)
+        pid = self.tmux('list-panes', '-t', 'api:', '-F', '#{pane_pid}').stdout
+        out = self.uninstall()
+        self.assertIn('Uninstalled. Your sessions still run', out)
+        self.assertEqual(self.tmux('list-panes', '-t', 'api:', '-F', '#{pane_pid}').stdout, pid)
+        self.assertNotIn('dev-session', self.tmux('show-options', '-t', 'api:').stdout)
+        self.tmux('kill-session', '-t', '=api')
+        self.assert_same(self.server(), server)
+        left = {k: v for k, v in self.files().items() if not k.startswith('.local')}     # the session record stays, with its folders
+        self.assert_same(left, files)
+        self.assertEqual([p.name for p in self.data.glob('*.json')], ['api.json'])
+
+    def test_reload_and_upgrade_give_what_a_new_server_has(self):
+        self.conf.write_text(self.CONF)
+        self.start_server()
+        self.first_install()
+        self.ds('api', '--folder', str(self.dev), '--detach', exe=self.exe)
+        tabs = self.set_option('-g', '@dev-session-tabs')
+        self.setup_sh(self.work)
+        self.tmux('run-shell', '%s --reload' % self.exe)
+        keys = ('show-options -s', 'show-options -g', 'show-options -gw', 'show-hooks -g', 'list-keys')
+        now = self.server()
+        self.assertEqual(self.set_option('-g', '@dev-session-tabs'), tabs)
+        self.kill_server(); self.start_server()
+        self.tmux('set-option', '-g', '@dev-session-tabs', tabs)                          # set when a session starts, not by the config
+        new = self.server()
+        self.assert_same({k: now[k] for k in keys}, {k: new[k] for k in keys})
+
+    def test_without_a_tmux_conf(self):
+        self.start_server()
+        files, server = self.files(), self.server()
+        self.first_install()
+        self.assertTrue(self.conf.exists())
+        self.uninstall()
+        self.assert_same(self.files(), files); self.assert_same(self.server(), server)
+
+    def test_config_in_the_xdg_folder_still_applies(self):
+        xdg = self.home / '.config/tmux'; xdg.mkdir(parents=True); (xdg / 'tmux.conf').write_text(self.CONF)
+        self.start_server()
+        files, server = self.files(), self.server()
+        self.assertIn('Your tmux prefix is C-a', self.first_install())
+        self.assertEqual((self.set_option('-g', 'prefix'), self.set_option('-g', 'status')), ('C-a', '2'))
+        self.tmux('run-shell', '%s --reload' % self.exe)
+        self.assertEqual((self.set_option('-g', 'prefix'), self.set_option('-g', 'status')), ('C-a', '2'))
+        self.uninstall()
+        self.assert_same(self.files(), files); self.assert_same(self.server(), server)
+
+    def test_tmux_conf_that_is_a_link(self):
+        dots = self.home / 'dotfiles'; dots.mkdir()
+        (dots / 'tmux.conf').write_text('set -g mouse off'); (dots / 'tmux.conf').chmod(0o600)        # no line end
+        self.conf.symlink_to('dotfiles/tmux.conf')
+        files = self.files()
+        self.first_install()
+        self.assertTrue(self.conf.is_symlink()); self.assertIn('source-file', (dots / 'tmux.conf').read_text())
+        self.uninstall()
+        self.assert_same(self.files(), files)
+
+    def test_edits_after_the_install_stay(self):
+        self.conf.write_text('set -g mouse off\n')
+        self.start_server()
+        self.first_install()
+        self.conf.write_text('# new first line\n' + self.conf.read_text().replace('# <<<', 'set -g @inside 1\n# <<<') + '\n\nset -g @late yes')
+        self.assertIn('Backups of ~/.tmux.conf that setup made', self.uninstall())
+        self.assertEqual(self.conf.read_text(), '# new first line\nset -g @inside 1\nset -g mouse off\n\n\nset -g @late yes')
+        self.assertEqual(self.set_option('-g', '@late'), 'yes')
+
+    def test_older_install_without_records(self):
+        for conf in ('set -g mouse off\nbind h select-pane -L\n', 'set -g mouse off', '', None):
+            with self.subTest(conf):
+                self.old_install(conf)
+                if conf: self.start_server()
+                out = self.uninstall()
+                self.assertFalse(self.conf.exists()) if not conf else self.assertEqual(self.conf.read_text(), conf)
+                self.assertFalse(self.exe.exists()); self.assertIn('.tmux.conf.backup.1700000000', out)
+                if conf: self.assertEqual((self.set_option('-g', 'mouse'), self.set_option('-g', 'status')), ('off', 'on')); self.kill_server()
+
+    def test_upgrade_of_an_older_install(self):
+        # Nothing that dev-session sets too: its lines move to the top.
+        self.old_install('# mine\nset -g @x 1\n')
+        self.assertNotIn('below your own', self.setup_sh(self.work).stdout)
+        self.assertTrue(self.conf.read_text().startswith('# >>> dev-session')); self.assertTrue(self.conf.read_text().endswith('<<<\n# mine\nset -g @x 1\n'))
+        self.uninstall(); self.assertEqual(self.conf.read_text(), '# mine\nset -g @x 1\n')
+        # A setting that dev-session replaces now: the lines stay where they are, and that is said once.
+        self.old_install('bind h select-pane -L\n'); before = self.conf.read_text()
+        out = self.setup_sh(self.work).stdout
+        self.assertIn("dev-session's lines are below your own settings", out); self.assertNotIn('Your own tmux settings replace', out)
+        self.assertNotIn('below your own', self.setup_sh(self.work).stdout)
+        self.assertEqual(self.conf.read_text(), before)
+        self.uninstall(); self.assertEqual(self.conf.read_text(), 'bind h select-pane -L\n')
+
+    def test_records_stay_for_the_next_install_unless_purged(self):
+        self.first_install()
+        self.ds('--set-root', str(self.dev), exe=self.exe); self.ds('api', '--detach', exe=self.exe)
+        (self.cfg / 'local.tmux.conf').write_text('set -g @tweak 1\n')
+        (self.cfg / 'machines.json').write_text('{"box": {"host": "user@box"}}')
+        out = self.uninstall()
+        self.assertIn('dev-session uninstall --machine box', out); self.assertIn('the repository, in %s' % self.work, out)
+        self.assertEqual({p.name for p in self.cfg.iterdir()}, {'dev_root', 'local.tmux.conf', 'machines.json'})
+        self.assertIn('api', self.sessions())
+        self.assertIn('not installed', self.ds('uninstall', '--yes').stdout)
+        self.setup_sh(self.work, '--yes')
+        self.assertIn('api', self.ds('list', '--json', exe=self.exe).stdout); self.assertEqual(self.set_option('-g', '@tweak'), '1')
+        (self.data / 'handoffs').mkdir(); (self.data / 'handoffs/x.md').write_text('said\n')
+        self.uninstall('--purge')
+        self.assertFalse(self.cfg.exists()); self.assertEqual([p.name for p in self.data.iterdir()], ['handoffs'])
+        self.assertIn('api', self.sessions()); self.assertTrue((self.dev / 'api').is_dir()); self.assertEqual(self.set_option('-gq', '@tweak'), '')
+
+    def test_own_files_in_the_way_come_back(self):
+        bin_ = self.home / '.local/bin'; bin_.mkdir(parents=True)
+        (bin_ / 'tmux-find').write_text('#!/bin/sh\necho mine\n'); (bin_ / 'tmux-find').chmod(0o700)
+        (bin_ / 'dev-session').symlink_to('../elsewhere')
+        skill = self.home / '.claude/skills/ds/SKILL.md'; skill.parent.mkdir(parents=True); skill.write_text('mine\n')
+        files = self.files()
+        out = self.first_install()
+        self.assertIn('Your own ~/.local/bin/tmux-find is kept in ~/.config/tmux-session-manager/replaced/', out); self.assertIn('Skipped /ds', out)
+        self.assertIn('tmux-find --global', (bin_ / 'tmux-find').read_text())
+        self.assertNotIn('is kept', self.setup_sh(self.work).stdout)
+        self.assertIn('put back your own ~/.local/bin/tmux-find', self.uninstall())
+        self.assert_same(self.files(), files)
+
+    def test_file_the_user_put_there_since_stays(self):
+        self.first_install()
+        mine = self.home / '.local/bin/tmux-find'; mine.unlink(); mine.write_text('mine\n')
+        keys = self.cfg / 'keys.txt'; keys.write_text(keys.read_text() + 'my note\n')
+        out = self.uninstall()
+        self.assertIn("~/.local/bin/tmux-find, which is not dev-session's", out); self.assertEqual(mine.read_text(), 'mine\n')
+        self.assertIn('keys.txt was changed since it was installed', out)
+        self.assertTrue(any('my note' in p.read_text() for p in (self.cfg / 'replaced').iterdir()))
+
+    def test_asks_first(self):
+        self.first_install()
+        before = self.files()
+        r = self.ds('uninstall', exe=self.exe, ok=False)
+        self.assertEqual(r.returncode, 1); self.assertIn('add --yes', r.stderr); self.assertIn('It will:', r.stdout); self.assertIn('It leaves:', r.stdout)
+        p, master, screen = self.start_tty('uninstall', exe=self.exe)
+        wait_for(lambda: 'Uninstall? [y/N]' in screen(), what='question'); self.key(master, 'n\r'); p.wait(20)
+        self.assertEqual(self.files(), before)
+        p, master, screen = self.start_tty('uninstall', exe=self.exe)
+        wait_for(lambda: 'Uninstall? [y/N]' in screen(), what='question'); self.key(master, 'y\r')
+        self.assertEqual(p.wait(60), 0, screen()); self.assertFalse(self.exe.exists())
+        self.assertIn('--purge is only for uninstall', self.ds('list', '--purge', ok=False).stderr)
+
+    def test_login_hook_is_removed_but_never_stopped(self):
+        self.first_install()
+        self.assertEqual(len([p for p in self.files() if 'tmux-session-manager' in p and ('LaunchAgents' in p or 'systemd' in p)]), 1)
+        self.uninstall()
+        self.assertEqual([p for p in self.files() if 'LaunchAgents' in p or 'systemd' in p], [])
+        if sys.platform == 'darwin': self.assertEqual(self.log('launchctl')[-1][0], 'bootout')
+        else:
+            self.assertIn(['--user', 'disable', 'tmux-session-manager-restore.service'], self.log('systemctl'))
+            self.assertFalse([c for c in self.log('systemctl') if 'stop' in c or ('--now' in c and 'tmux-session-manager-restore.service' in c)])
+
+    def test_sessions_nobody_is_attached_to_stay(self):
+        """The user's own destroy-unattached, which an older install replaced, must not close what runs now."""
+        self.old_install('set -g destroy-unattached on\n')
+        self.ds('api', '--folder', str(self.dev), '--detach', exe=self.exe)
+        self.uninstall()
+        self.assertIn('api', self.sessions()); self.assertEqual(self.set_option('-g', 'destroy-unattached'), 'on')
+
+    def test_first_install_asks_and_later_ones_do_not(self):
+        _, work = self.checkout()
+        r = self.setup_sh(work, ok=False)
+        self.assertEqual(r.returncode, 1); self.assertIn('It will:', r.stdout); self.assertIn('setup.sh --yes', r.stdout)
+        self.assertEqual(self.files(), {})
+        for answer, code in (('n\r', 1), ('y\r', 0)):
+            master, slave = pty.openpty()
+            p = subprocess.Popen(['bash', str(work / 'setup.sh')], env=self.env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True); os.close(slave)
+            out = []
+            def read(fd=master, out=out):
+                while True:
+                    try: data = os.read(fd, 4096)
+                    except OSError: return
+                    if not data: return
+                    out.append(data.decode(errors='replace'))
+            t = threading.Thread(target=read, daemon=True); t.start()
+            wait_for(lambda out=out: 'Install? [y/N]' in ''.join(out), what='question'); os.write(master, answer.encode())
+            self.assertEqual(p.wait(60), code, ''.join(out)); t.join(5); os.close(master)
+            self.assertEqual(self.exe.exists(), code == 0)
+        self.assertNotIn('It will:', self.setup_sh(work).stdout)
+        self.assertNotIn('It will:', self.ds('upgrade', exe=self.exe).stdout)
+
+    def test_on_another_machine(self):
+        self.first_install()
+        (self.rhome / '.config/tmux-session-manager/dev_root').unlink()
+        (self.rhome / '.tmux.conf').write_text('set -g mouse off\n')
+        self.ds('machine', 'add', 'box', 'user@box', exe=self.exe)
+        self.assertTrue((self.rhome / '.local/bin/dev-session').exists())
+        r = self.ds('uninstall', '--machine', 'box', exe=self.exe, ok=False)
+        self.assertIn('add --yes', r.stdout + r.stderr); self.assertTrue((self.rhome / '.local/bin/dev-session').exists())
+        self.ds('uninstall', '--machine', 'box', '--yes', exe=self.exe)
+        self.assertEqual((self.rhome / '.tmux.conf').read_text(), 'set -g mouse off\n')
+        self.assertEqual([str(p) for p in self.rhome.rglob('*') if 'dev-session' in p.name or ('tmux-session-manager' in p.name and p.name != 'tmux-session-manager')], [])
+        self.assertFalse((self.rhome / '.local/share/tmux-session-manager').exists())
+        self.assertTrue(self.exe.exists())
+
+    def test_machine_that_is_too_old_to_uninstall(self):
+        self.first_install()
+        self.ds('machine', 'add', 'box', 'user@box', exe=self.exe)
+        (self.rhome / '.local/bin/dev-session').write_text('#!/bin/sh\necho "usage: dev-session"; echo "$@" >> "$STUB_LOG/old"\n')
+        r = self.ds('uninstall', '--machine', 'box', '--yes', exe=self.exe, ok=False)
+        self.assertIn('dev-session upgrade --machine box', r.stderr); self.assertEqual((self.logs / 'old').read_text(), '--help\n')
+
+    def test_server_with_a_config_of_its_own(self):
+        """tmux -f FILE doesn't read ~/.tmux.conf."""
+        mine = self.home / 'my.conf'; mine.write_text(self.CONF)
+        r = self.tmux('-f', str(mine), 'new-session', '-d', '-s', 'work', 'exec sleep 600'); self.assertEqual(r.returncode, 0, r.stderr)
+        server = self.server()
+        self.first_install(); self.assertEqual((self.set_option('-g', 'prefix'), self.set_option('-g', 'status')), ('C-a', '2'))
+        self.uninstall(); self.assert_same(self.server(), server)
+
+    def test_programs_it_installed_are_named(self):
+        out = self.first_install(); self.assertNotIn('It installed', self.ds('uninstall', exe=self.exe, ok=False).stdout)
+        self.sh(sys.executable, str(self.exe), '_setup', str(self.work), 'tmux')
+        self.assertIn('It installed: tmux', self.uninstall()); self.assertIn('Installed.', out)
 
 
 class TmuxConfig(Env):

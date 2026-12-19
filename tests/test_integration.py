@@ -2359,7 +2359,10 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.first_install()
         self.ds('machine', 'add', 'box', 'user@box', exe=self.exe)
         (self.rhome / '.local/bin/dev-session').unlink()
-        self.assertIn('box is no longer in your list', self.ds('uninstall', '--machine', 'box', exe=self.exe).stdout)
+        listed = self.home / '.config/tmux-session-manager/machines.json'; m = json.loads(listed.read_text())
+        m['box']['run_as'] = 'me'; listed.write_text(json.dumps(m))
+        r = self.ds('uninstall', '--machine', 'box', exe=self.exe)
+        self.assertIn('box is no longer in your list', r.stdout); self.assertIn('machine add box user@box --run-as me', r.stdout)
         self.assertEqual(json.loads((self.home / '.config/tmux-session-manager/machines.json').read_text()), {})
 
     def test_machine_that_is_too_old_to_uninstall(self):

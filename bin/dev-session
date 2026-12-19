@@ -1801,7 +1801,7 @@ def uninstall_from(name, m):
     if code or not gone_from(m): raise SystemExit(code)   # it failed, or the answer was no
     ms = machines(); ms.pop(name, None); save_machines(ms)
     print('%s is no longer in your list of machines. To add it again: dev-session machine add %s %s%s'
-          % (name, name, m['host'], ' --run-as ' + m['user'] if m.get('user') else ''))
+          % (name, name, m['host'], ' --run-as ' + m['run_as'] if m.get('run_as') else ''))
 
 def check_uninstall(name, m):
     """An older dev-session on machine m would take the word uninstall for a session name."""

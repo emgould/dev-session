@@ -834,6 +834,7 @@ class Machines(Env):
         self.assertEqual(json.loads((self.home / '.config/tmux-session-manager/machines.json').read_text()),
                          {'box': {'host': 'user@box'}})
         self.assertTrue(os.access(self.rhome / '.local/bin/dev-session', os.X_OK))
+        self.assertTrue(os.access(self.rhome / '.local/bin/tmux-find', os.X_OK))
         self.assertTrue((self.rhome / '.local/share/tmux-session-manager/src/setup.sh').exists())
         self.assertTrue((self.rhome / '.claude/skills/ds/SKILL.md').exists())
         self.assertEqual(self.log('ssh-copy-id'), [])            # key login already worked
@@ -2129,6 +2130,7 @@ class ToolKeys(Env):
         # yazi, glow or vim (often in the same folder as tmux or less) is never found.
         for name in ('tmux', 'less'):
             (bin_ / name).symlink_to(shutil.which(name, path=self.env['PATH']))
+        exe = self.home / '.local/bin/dev-session'; exe.parent.mkdir(parents=True, exist_ok=True); exe.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, BIN)); exe.chmod(0o755)
         (self.home / '.tmux.conf').write_text('source-file "%s"\n' % (ROOT / 'config/tmux.conf'))
         cfg = self.home / '.config/tmux-session-manager'; shutil.copy(ROOT / 'config/keys.txt', cfg / 'keys.txt')
         r = self.tmux('-f', str(self.home / '.tmux.conf'), 'new-session', '-d', '-s', 'api', '-x', '200', '-y', '28')
@@ -2147,22 +2149,51 @@ class ToolKeys(Env):
         self.start()
         keys = {line.split()[3]: line for line in self.tmux('list-keys', '-T', 'prefix').stdout.splitlines() if len(line.split()) > 3}
         for key, text in (('y', 'yazi'), ('b', 'yazi --client-id 1'), ('v', 'vim'), ('g', 'glow -p'),
-                          ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
+                          ('f', 'tmux-find'), ('F', 'tmux-find --global'), ('t', 'tmux -L scratch'), ('r', 'source-file'), ('?', 'keys.txt')):
             self.assertIn(text, keys[key], key)
-        for key in 'ybvgtr?':
+        for key in 'fFybvgtr?':
             self.assertIn('(Ctrl+B %s)' % key, keys['h'])
         self.key('h'); wait_for(lambda: 'Files in a popup: yazi (Ctrl+B y)' in self.screen(), what='menu')
-        self.press('y'); wait_for(lambda: 'yazi is not installed' in self.screen(), what='message from the menu')
+        self.press('y'); wait_for(lambda: 'Ctrl+B y needs yazi' in self.screen(), what='offer from the menu')
 
-    def test_missing_tool_shows_a_message_instead_of_a_pane(self):
-        self.start()
-        for key, tool in (('y', 'yazi'), ('b', 'yazi'), ('v', 'vim'), ('g', 'glow')):
+    def brew(self, script='exit 0'):
+        '''A Homebrew that only writes down what it is asked for, and runs script.'''
+        p = self.tmp / 'tools/brew'; p.write_text('#!/bin/sh\necho "$@" >> "$STUB_LOG/brew"\n%s\n' % script); p.chmod(0o755)
+
+    def test_missing_tool_offers_to_install_it(self):
+        self.start(); self.brew()
+        for key, tools, cmd in (('y', 'yazi', 'yazi'), ('b', 'yazi', 'yazi'), ('v', 'vim', 'vim'), ('g', 'glow', 'glow'),
+                                ('f', 'fd and fzf', 'fd fzf'), ('F', 'fd and fzf', 'fd fzf')):
             before = self.panes()
             self.key(key)
-            msg = '%s is not installed: see README, Optional tools' % tool
-            wait_for(lambda msg=msg: msg in self.screen(), what=tool + ' message')
+            wait_for(lambda: 'Press i to install' in self.screen(), what=key + ' offer')
+            self.assertIn('Ctrl+B %s needs %s, not installed on ' % (key, tools), self.screen())
+            self.assertIn('brew install ' + cmd, self.screen())
+            self.assertEqual('bat and nvim' in self.screen(), key in 'fF')
+            self.press('n'); wait_for(lambda: 'Press i to install' not in self.screen(), what='popup closed')
             self.assertEqual(self.panes(), before)
-            self.press('Escape'); wait_for(lambda: 'is not installed' not in self.screen(), what='message gone')
+        self.assertFalse((self.logs / 'brew').exists())              # nothing was installed
+
+    def test_i_installs_the_tool_and_then_opens_it(self):
+        self.start(['made-yazi', 'made-glow'])
+        t = self.tmp / 'tools'
+        self.brew('/bin/mv "%s/made-$2" "%s/$2"' % (t, t))
+        self.key('y'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer')
+        self.press('i'); wait_for(lambda: 'made-yazi-stub' in self.screen(), what='yazi opened')
+        self.assertEqual((self.logs / 'brew').read_text(), 'install yazi\n')
+        self.press('C-c'); wait_for(lambda: 'made-yazi-stub' not in self.screen(), what='popup closed')
+        (t / 'yazi').rename(t / 'made-yazi')
+        self.key('b'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer again')
+        self.press('i'); wait_for(lambda: len(self.panes()) == 2, what='yazi pane beside')
+        self.key('g'); wait_for(lambda: 'Press i to install' in self.screen(), what='glow offer')
+        self.press('i'); wait_for(lambda: 'File path:' in self.screen(), what='prompt for glow')
+
+    def test_failed_install_says_so(self):
+        self.start(); self.brew('exit 1')
+        self.key('g'); wait_for(lambda: 'Press i to install' in self.screen(), what='offer')
+        self.press('i'); wait_for(lambda: 'That did not work.' in self.screen(), what='failure')
+        self.press('n'); wait_for(lambda: 'That did not work.' not in self.screen(), what='popup closed')
+        self.assertEqual(len(self.panes()), 1)
 
     def test_b_opens_yazi_beside_and_closes_only_that_pane(self):
         self.start(['yazi'])
@@ -2191,6 +2222,23 @@ class ToolKeys(Env):
         wait_for(lambda: (self.logs / 'glow.args').exists(), what='glow started')
         self.assertEqual((self.logs / 'glow.args').read_text().split(), ['-p', 'notes.md'])
         self.assertEqual(len(self.panes()), 2)
+
+    def test_f_and_F_open_the_finder_in_the_right_folder(self):
+        self.start(['fd', 'fzf'])
+        finder = self.home / '.local/bin/tmux-find'; finder.parent.mkdir(parents=True, exist_ok=True)
+        finder.touch(); finder.chmod(0o755)
+        start = self.tmux('display-message', '-p', '-t', 'api:', '#{session_path}').stdout.strip()
+        folder = (self.tmp / 'my folder'); folder.mkdir()
+        self.tmux('new-window', '-t', 'api:', '-c', str(folder))
+        wait_for(lambda: self.tmux('display-message', '-p', '-t', 'api:', '#{pane_current_path}').stdout.strip() == str(folder), what='shell in folder')
+        for key, where, args in (('f', str(folder), ''), ('F', start, '--global')):
+            out = self.logs / ('finder' + key)
+            finder.write_text('#!/bin/sh\npwd > "%s.tmp"; echo "$*" >> "%s.tmp"; mv "%s.tmp" "%s"; echo finder-stub; read x\n' % ((out,) * 4))
+            self.tmux('set-environment', '-g', 'PATH', str(self.tmp / 'tools') + ':/usr/bin:/bin')
+            self.key(key); wait_for(lambda: 'finder-stub' in self.screen(), what=key + ' popup')
+            got = out.read_text().split('\n')
+            self.assertEqual((os.path.realpath(got[0]), got[1]), (os.path.realpath(where), args))
+            self.press('Enter'); wait_for(lambda: 'finder-stub' not in self.screen(), what='popup closed')
 
     def test_t_shows_and_hides_a_scratch_terminal(self):
         self.start()
@@ -2237,11 +2285,126 @@ class ToolKeys(Env):
         def opt(*a): return self.tmux('show-options', '-v', *a).stdout.strip()
         self.assertIn(opt('-s', 'default-terminal'), ('tmux-256color', 'screen-256color'))
         self.assertEqual((opt('-g', 'base-index'), opt('-gw', 'pane-base-index'), opt('-s', 'exit-empty'), opt('-s', 'set-clipboard'), opt('-s', 'extended-keys')), ('1', '1', 'off', 'on', 'on'))
+        # tmux 3.5 and later have the option; older ones load the config without it, and without an error.
+        self.assertIn(self.tmux('show-options', '-sqv', 'extended-keys-format').stdout.strip(), ('csi-u', ''))
+        r = self.tmux('source-file', str(ROOT / 'config/tmux.conf')); self.assertEqual((r.returncode, r.stderr), (0, ''))
         for table in ('copy-mode', 'copy-mode-vi'):
             self.assertIn('copy-selection-and-cancel', self.tmux('list-keys', '-T', table, 'MouseDragEnd1Pane').stdout)
         self.tmux('source-file', str(ROOT / 'config/tmux.conf'))     # reloading doesn't add the same entries again
         self.assertEqual(opt('-s', 'terminal-features').splitlines().count('xterm*:clipboard'), 1)
         self.assertEqual(opt('-g', 'update-environment').splitlines().count('TERM_PROGRAM'), 1)
+
+
+class Finder(Env):
+    '''bin/tmux-find with stubs for fd, fzf and the programs that open a file.'''
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'finder'; self.bin.mkdir()
+        self.dir = self.tmp / 'my project'; self.dir.mkdir()
+        self.stub('fd', 'printf "%s\\n" "$@" > "$STUB_LOG/fd"\nprintf "%s\\n" "$FD_FINDS"\nexit ${FD_EXIT:-0}')
+        self.stub('fzf', 'printf "%s\\n" "$@" > "$STUB_LOG/fzf"\ncat > "$STUB_LOG/list"\n[ -n "$PICK" ] || exit 130\necho "$PICK"')
+        for name in ('nvim', 'yazi', 'bat'): self.stub(name, 'printf "%s\\n" "$@" > "$STUB_LOG/' + name + '"')
+
+    def stub(self, name, body):
+        p = self.bin / name; p.write_text('#!/bin/sh\n%s\n' % body); p.chmod(0o755)
+
+    def find(self, *a, cwd=None, **env):
+        for f in self.logs.iterdir(): f.unlink()
+        # The stubs come first; a real fd, fzf or nvim of this machine stays behind them.
+        return subprocess.run(['bash', str(ROOT / 'bin/tmux-find'), *a], cwd=cwd or self.dir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              env={**self.env, 'PATH': str(self.bin) + ':/usr/bin:/bin', 'STUB_LOG': str(self.logs), **env}, timeout=30)
+
+    def args(self, name): return (self.logs / name).read_text().splitlines()
+
+    def test_a_file_opens_in_the_editor_and_a_folder_in_yazi(self):
+        f = self.dir / 'a file.txt'; f.write_text('x')
+        self.assertEqual(self.find(PICK=str(f)).returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
+        self.assertEqual(os.path.realpath(self.args('fd')[-1]), os.path.realpath(self.dir))
+        self.assertEqual(self.find(PICK=str(self.dir)).returncode, 0)
+        self.assertEqual(self.args('yazi'), [str(self.dir)])
+        r = self.find()                                              # Esc
+        self.assertEqual((r.returncode, r.stdout, [n for n in ('nvim', 'yazi') if (self.logs / n).exists()]), (0, '', []))
+
+    def test_a_pick_opens_though_fd_failed(self):
+        f = self.dir / 'a.txt'; f.write_text('x')                    # a folder it can't read, or the pick came before it was done
+        self.assertEqual(self.find(PICK=str(f), FD_EXIT='1').returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
+
+    def test_listed_folders_and_excludes(self):
+        one, two = self.home / 'one', self.dir / 'src'; one.mkdir(); two.mkdir()
+        (self.dir / 'x.log').write_text('')                          # an unquoted *.log would become this
+        (self.dir / '.tmux.find.conf').write_text('# mine\n~/one\n  ./src  \n\n!*.log\n~/missing')
+        r = self.find('--global')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fd = self.args('fd')
+        self.assertEqual([os.path.realpath(x) for x in fd[-2:]], [os.path.realpath(one), os.path.realpath(two)])
+        self.assertEqual(fd[fd.index('*.log') - 1], '--exclude')
+        reload = next(x for x in self.args('fzf') if x.startswith('ctrl-f:')).split('reload(', 1)[1][:-1]
+        subprocess.run(['sh', '-c', reload], cwd=self.dir, env={**self.env, 'PATH': str(self.bin) + ':/usr/bin:/bin', 'STUB_LOG': str(self.logs)}, check=True, capture_output=True)
+        self.assertEqual(self.args('fd'), fd)                        # Ctrl+F lists the same again
+
+    def test_no_list_of_folders_says_so(self):
+        r = self.find('--global')
+        self.assertIn('No .tmux.find.conf in', r.stdout); self.assertNotEqual(r.returncode, 0)
+
+    def test_regex_search_turns_fzf_matching_off(self):
+        self.find()
+        binds = [x for x in self.args('fzf') if x.startswith('ctrl-')]
+        self.assertIn('+disable-search+reload(', next(x for x in binds if x.startswith('ctrl-r:')))
+        self.assertIn('+enable-search+reload(', next(x for x in binds if x.startswith('ctrl-f:')))
+
+    def test_debian_names(self):
+        (self.bin / 'fd').rename(self.bin / 'fdfind')
+        if shutil.which('fd', path='/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin'): self.skipTest('a real fd is installed')
+        f = self.dir / 'a.txt'; f.write_text('x')
+        self.assertEqual(self.find(PICK=str(f)).returncode, 0)
+        self.assertEqual(self.args('nvim'), [str(f)])
+
+
+class Tools(Env):
+    '''dev-session tools, with stub package managers.'''
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / 'pkg'; self.bin.mkdir()
+        self.penv = dict(self.env, PATH=str(self.bin))
+
+    def stub(self, *names):
+        for name in names:
+            p = self.bin / name; p.write_text('#!/bin/sh\necho "%s $*" >> "$STUB_LOG/installs"\n[ "${0##*/}" != sudo ] || "$@"\n' % name); p.chmod(0o755)
+
+    def tools(self, *a):
+        return subprocess.run([sys.executable, str(BIN), 'tools', *a], env=self.penv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def test_lists_and_installs_with_homebrew(self):
+        self.stub('brew', 'fd', 'fzf', 'bat', 'nvim', 'yazi', 'vim')
+        with_glow = shutil.which('glow', path='/opt/homebrew/bin:/usr/local/bin') and sys.platform == 'darwin'
+        r = self.tools()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^fzf +installed +Ctrl\+B f F')
+        self.assertFalse((self.logs / 'installs').exists())          # it only shows how, without a terminal
+        if with_glow: self.skipTest('a real glow is installed')
+        self.assertRegex(r.stdout, r'(?m)^glow +not installed +Ctrl\+B g')
+        self.assertIn('  brew install glow\n', r.stdout)
+        self.assertEqual(self.tools('--yes').returncode, 0)
+        self.assertEqual((self.logs / 'installs').read_text(), 'brew install glow\n')
+
+    @unittest.skipIf(sys.platform == 'darwin', 'apt is for Linux')
+    def test_apt_and_tools_without_a_package(self):
+        self.stub('apt-get', 'sudo', 'fzf', 'vim')
+        r = self.tools('--yes')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('apt-get install -y fd-find bat neovim', r.stdout)
+        for t in ('yazi', 'glow'): self.assertIn('%s: no package for this machine. See https://' % t, r.stdout)
+        self.assertIn('apt-get update\n', (self.logs / 'installs').read_text())
+        self.assertIn('apt-get install -y fd-find bat neovim\n', (self.logs / 'installs').read_text())
+
+    def test_every_key_that_needs_a_tool_offers_it(self):
+        conf = (ROOT / 'config/tmux.conf').read_text()
+        keys = re.search(r'^KEY_TOOLS = \{.*?^\}', BIN.read_text(), re.M | re.S).group()
+        want = set(re.findall(r"'(\w)': \(\[", keys))
+        self.assertEqual(set(re.findall(r'--tools-for (\w)', conf)), want)
+        for k in want: self.assertEqual(conf.count('--tools-for %s"' % k), 2, k)      # the key and the menu
 
 
 class CheatSheet(unittest.TestCase):

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Ctrl+B f and F in tmux: find a file or folder by name, look at it and open it.
+#   tmux-find [FOLDER|FILE]   search FOLDER (default: the current one)
+#   tmux-find --global        search the folders listed in ./.tmux.find.conf, or else in tmux.find.conf beside this script
+# A .tmux.find.conf has one folder a line; !NAME leaves NAME out, # starts a comment.
+set -euo pipefail
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+
+# The first of these programs that is installed. Debian and Ubuntu call fd fdfind, and bat batcat.
+first() { local c; for c in "$@"; do if command -v "$c" >/dev/null 2>&1; then echo "$c"; return; fi; done; }
+FD="$(first fd fdfind)"
+EDIT="$(first nvim vim vi)"
+BAT="$(first bat batcat)"
+if [ -z "$FD" ] || ! command -v fzf >/dev/null 2>&1; then
+  echo "tmux-find needs fd and fzf: see README, Optional tools"
+  read -n 1 -s -r -p "Press any key to close..."
+  exit 1
+fi
+if [ -n "$BAT" ]; then SHOW="$BAT --style=numbers --color=always --line-range :200 {}"; else SHOW="head -n 200 {}"; fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GLOBAL_CONF="$SCRIPT_DIR/tmux.find.conf"
+
+# Default excludes applied to both local and global searches
+FD_EXCLUDES=(
+  --exclude .git
+  --exclude node_modules
+  --exclude target
+  --exclude dist
+  --exclude .next
+  --exclude .turbo
+  --exclude coverage
+  --exclude .DS_Store
+)
+
+SEARCH_DIRS=()
+QUERY=""
+BASE_DIR="$(pwd)"
+
+load_conf() {
+  local conf_file="$1"
+  local base="$2"
+  while IFS= read -r line || [ -n "$line" ]; do
+    # Trim whitespace; skip blank lines and comments
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    if [[ "$line" == \!* ]]; then
+      FD_EXCLUDES+=(--exclude "${line#!}")
+    else
+      expanded="${line/#\~/$HOME}"
+      # Resolve relative paths (like ./src or ../shared) against the session dir
+      [[ "$expanded" != /* ]] && expanded="$base/$expanded"
+      if [ -d "$expanded" ]; then SEARCH_DIRS+=("$expanded"); fi
+    fi
+  done < "$conf_file"
+}
+
+if [ "${1:-}" = "--global" ]; then
+  if [ -f "$BASE_DIR/.tmux.find.conf" ]; then
+    load_conf "$BASE_DIR/.tmux.find.conf" "$BASE_DIR"
+  elif [ -f "$GLOBAL_CONF" ]; then
+    load_conf "$GLOBAL_CONF" "$HOME"
+  else
+    echo "No .tmux.find.conf in $BASE_DIR or $GLOBAL_CONF"
+    read -n 1 -s -r -p "Press any key to close..."
+    exit 1
+  fi
+
+  if [ "${#SEARCH_DIRS[@]}" -eq 0 ]; then
+    SEARCH_DIRS=("$BASE_DIR")
+  fi
+else
+  RAW="${1:-$BASE_DIR}"
+  TARGET="${RAW/#\~/$HOME}"
+  if [ -d "$TARGET" ]; then
+    LOCAL_CONF="$TARGET/.tmux.find.conf"
+    if [ -f "$LOCAL_CONF" ]; then
+      load_conf "$LOCAL_CONF" "$TARGET"
+    fi
+    # If no directories were listed in .tmux.find.conf (e.g., it only had !excludes),
+    # default to searching the target directory itself.
+    if [ "${#SEARCH_DIRS[@]}" -eq 0 ]; then
+      SEARCH_DIRS=("$TARGET")
+    fi
+  elif [ -f "$TARGET" ]; then
+    exec "$EDIT" "$TARGET"
+  else
+    SEARCH_DIRS=("$(dirname "$TARGET")")
+    QUERY="$(basename "$TARGET")"
+  fi
+fi
+
+FD_BASE=("$FD" --hidden --follow "${FD_EXCLUDES[@]}")
+# The same for fzf, which runs it in a shell: quoted, so an exclude such as *.log stays as it is.
+FD_SH="$(printf '%q ' "${FD_BASE[@]}")"
+DIRS_SH="$(printf '%q ' "${SEARCH_DIRS[@]}")"
+
+# fd fails when it can't read some folder, or when you pick before it is done. Only what fzf prints counts.
+# In regex mode fd does the matching, so fzf's own search is off; Ctrl-r again searches for the changed text.
+selection=$({ "${FD_BASE[@]}" . "${SEARCH_DIRS[@]}" 2>/dev/null || true; } | fzf \
+  --query="$QUERY" \
+  --height=100% \
+  --layout=reverse \
+  --border \
+  --header="Enter: open | Ctrl-e: edit | Ctrl-r: regex search | Ctrl-f: fuzzy | Esc: quit" \
+  --prompt="Find (Fuzzy) > " \
+  --bind "ctrl-e:execute($EDIT {})" \
+  --bind "ctrl-r:change-prompt(Find (Regex) > )+disable-search+reload($FD_SH --regex -- {q} $DIRS_SH)" \
+  --bind "ctrl-f:change-prompt(Find (Fuzzy) > )+enable-search+reload($FD_SH . $DIRS_SH)" \
+  --preview "if [ -d {} ]; then ls -la {}; else $SHOW; fi" \
+  --preview-window=right:55%:wrap) || exit 0
+
+[ -z "$selection" ] && exit 0
+
+if [ -d "$selection" ] && command -v yazi >/dev/null 2>&1; then
+  exec yazi "$selection"
+else
+  exec "$EDIT" "$selection"
+fi

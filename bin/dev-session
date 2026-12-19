@@ -34,6 +34,9 @@
   dev-session tools [--yes]        the optional programs the Ctrl+B keys use, and install missing ones
   dev-session upgrade [--machine all|M]
                                    update from git and push to machines
+  dev-session uninstall [--machine M] [--yes] [--purge]
+                                   remove dev-session and put your tmux setup back; sessions keep
+                                   running. --purge also removes its records and settings
 """
 import argparse, codecs, concurrent.futures, ctypes, difflib, fcntl, getpass, glob, hashlib, json, os, pathlib, re, select, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, termios, textwrap, threading, time, tty, unicodedata, uuid
 
@@ -101,7 +104,7 @@ def records():
     if not D.is_dir(): return {}
     return {f.stem: json.loads(f.read_text()) for f in sorted(D.glob('*.json'))}
 
-COMMANDS = ['list', 'stop', 'rm', 'doctor', 'tools', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename', 'switch-agent']
+COMMANDS = ['list', 'stop', 'rm', 'doctor', 'tools', 'upgrade', 'machine', 'set-id', 'adopt', 'restore', 'paste', 'move', 'rename', 'switch-agent', 'uninstall']
 
 def similar(word, choices, cutoff=0.6):
     """Up to 3 choices that look like a typo of word (case ignored)."""
@@ -1017,7 +1020,7 @@ def install_remote(name, m):
     r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], upload], input=archive, capture_output=True)
     if r.returncode: raise SystemExit('Upload to %s failed: %s' % (name, r.stderr.decode().strip()))
     tarball = r.stdout.decode().strip()
-    script = 'set -e; d="$HOME/%s"; rm -rf "$d"; mkdir -p "$d"; tar -x -C "$d" -f "$1"; bash "$d/setup.sh"' % REMOTE_SRC
+    script = 'set -e; d="$HOME/%s"; rm -rf "$d"; mkdir -p "$d"; tar -x -C "$d" -f "$1"; bash "$d/setup.sh" --yes' % REMOTE_SRC
     try:
         run('ssh', *SSH_OPTS, '-t', m['host'], as_user(m, shlex.join(['sh', '-c', script, 'install', tarball])))
     finally:
@@ -1038,8 +1041,8 @@ def remote_sessions(ms):
     with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
         return dict(zip(ms, ex.map(machine_sessions, ms.values())))
 
-def forward(m, extra=()):
-    """Run this same dev-session command on machine m, in this terminal."""
+def forward(m, extra=(), wait=False):
+    """Run this same dev-session command on machine m, in this terminal. With wait, come back with its exit code."""
     argv, skip = [], False
     for x in sys.argv[1:]:
         if skip: skip = False; continue
@@ -1048,7 +1051,9 @@ def forward(m, extra=()):
         argv.append(x)
     # Notice a dead connection within a minute instead of hanging.
     alive = ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4']
-    os.execvp('ssh', ['ssh', *SSH_OPTS, *alive, '-t', m['host'], remote_command(m, argv + list(extra))])
+    cmd = ['ssh', *SSH_OPTS, *alive, '-t', m['host'], remote_command(m, argv + list(extra))]
+    if wait: return subprocess.run(cmd).returncode
+    os.execvp('ssh', cmd)
 
 def pick(title, options):
     """Arrow-key menu on the terminal. options: [(label, selectable)].
@@ -1462,8 +1467,9 @@ def tools_popup(key):
     if not cmds or pages: press_key('Press any key to close. '); return
     if press_key('Press i to install now, or any other key to close. ') != 'i': return
     print()
-    ok = install(cmds)
+    ok, before = install(cmds), miss
     miss = missing_tools(need, path)
+    note_packages(set(before) - set(miss))
     if miss: press_key('\n%s Press any key to close. ' % ('Installed, but tmux does not find %s on its PATH.' % ' and '.join(miss) if ok else 'That did not work.'))
 
 def cmd_tools(yes):
@@ -1481,7 +1487,9 @@ def cmd_tools(yes):
         try: yes = input('Install now? [y/N] ').strip().lower() in ('y', 'yes')
         except (EOFError, KeyboardInterrupt): print()
         if not yes: return
-    if not install(cmds): raise SystemExit('The install did not finish.')
+    ok = install(cmds)
+    note_packages(set(miss) - set(missing_tools(TOOLS)))
+    if not ok: raise SystemExit('The install did not finish.')
 
 def cmd_upgrade(target):
     src = source_dir()
@@ -1496,6 +1504,465 @@ def cmd_upgrade(target):
         print('--- upgrading %s ---' % name, flush=True)
         install_remote(name, m[name])
 
+# ---------------------------------------------------------------- setup and uninstall
+# setup.sh runs `dev-session _setup`; uninstall undoes it from what that recorded in installed.json, or, for an
+# install made by an older setup.sh, from what dev-session's own files and lines look like.
+# What dev-session changes in tmux is never listed here: it is the difference between a throwaway tmux server
+# with config/tmux.conf and one without.
+SETUP = C / 'installed.json'      # files: {path: sha256 as installed}, replaced: {path: where the user's own file is kept},
+#                                   dirs: folders it made, conf: {existed, backup} of ~/.tmux.conf, packages: programs it installed
+CONF = H / '.tmux.conf'
+REPLACED = C / 'replaced'
+BLOCK = (b'# >>> dev-session: its tmux settings. Yours below win. "dev-session uninstall" removes these lines >>>',
+         b'# <<< dev-session <<<')
+CONF_LINES = tuple(os.fsencode('source-file "%s"' % (C / f)) for f in ('tmux.conf', 'local.tmux.conf'))
+SKILL = 'skills/dev-session/SKILL.md', 0o644, b'# /dev-session'
+FILES = [   # path, file in the repository, mode, a line that only dev-session's own has (None: in its own folder)
+    (H / '.local/bin/dev-session', 'bin/dev-session', 0o755, b'"""dev-session: persistent tmux sessions for shells and coding agents.'),
+    (H / '.local/bin/tmux-find', 'bin/tmux-find', 0o755, b'# Ctrl+B f and F in tmux: find a file or folder by name, look at it and open it.'),
+    (C / 'tmux.conf', 'config/tmux.conf', 0o644, None),
+    (C / 'keys.txt', 'config/keys.txt', 0o644, None),
+    *((H / '.claude/skills' / s / 'SKILL.md', *SKILL) for s in ('dev-session', 'ds')),
+]
+HOOK = 'com.tmux-session-manager.restore' if sys.platform == 'darwin' else 'tmux-session-manager-restore.service'
+MARK = '@@dev-session@@'
+
+def short(path):
+    return re.sub('^' + re.escape(str(H)) + '(?=/|$)', '~', str(path))
+
+def setup_state():
+    try: st = json.loads(SETUP.read_text())
+    except (OSError, ValueError): st = {}
+    for k, v in dict(files={}, replaced={}, dirs=[], packages=[]).items(): st.setdefault(k, v)
+    return st
+
+def all_files(st):
+    """FILES, and /dev-session and /ds for Pi as prompt templates: in its folder and where setup put them before
+    (PI_CODING_AGENT_DIR can change), as far as those folders exist."""
+    paths = [Pi.home() / 'prompts' / (s + '.md') for s in ('dev-session', 'ds')]
+    paths += [p for p in map(pathlib.Path, st['files']) if p.parent.name == 'prompts']
+    return [*FILES, *((p, *SKILL) for p in dict.fromkeys(paths) if p.parents[1].is_dir())]
+
+def save_setup(st):
+    t = SETUP.with_suffix('.tmp'); t.write_text(json.dumps(st, indent=2)); t.replace(SETUP)
+
+def note_packages(names):
+    """Remember that dev-session installed these programs."""
+    if not C.is_dir(): return
+    st = setup_state(); st['packages'] = sorted({*st['packages'], *names}); save_setup(st)
+
+def make_folder(path, st):
+    """mkdir -p that remembers the folders it makes."""
+    new = [d for d in (path, *path.parents) if not d.exists()]
+    path.mkdir(parents=True, exist_ok=True)
+    st['dirs'] += [str(d) for d in reversed(new) if str(d) not in st['dirs']]
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+
+def own_file(st, path, mark):
+    """'ours', 'edited' (ours, changed since it was installed), 'theirs' or None if there is no file."""
+    if not os.path.lexists(path): return None
+    if path.is_symlink() or not path.is_file(): return 'theirs'      # setup writes plain files
+    data = path.read_bytes()
+    known = st['files'].get(str(path))
+    if known == sha(data): return 'ours'
+    if mark and mark not in data.splitlines(): return 'theirs'
+    return 'edited' if known else 'ours'
+
+def put_aside(path, copy=False):
+    REPLACED.mkdir(parents=True, exist_ok=True)
+    name = '%s.%d' % (re.sub('^~?/', '', short(path)).replace('/', '-').lstrip('.'), time.time())
+    to = next(p for p in (REPLACED / (name + x) for x in ('', *('-%d' % i for i in range(2, 99)))) if not os.path.lexists(p))
+    if copy: shutil.copy2(path, to)
+    else: shutil.move(str(path), str(to))
+    return to
+
+def put_file(st, path, data, mode, mark):
+    """Install one file. A file there that isn't dev-session's is kept, and uninstall puts it back."""
+    what = own_file(st, path, mark)
+    make_folder(path.parent, st)
+    if what == 'edited':
+        print('%s was changed since it was installed. Your version is in %s' % (short(path), short(put_aside(path, copy=True))))
+    elif what == 'theirs':
+        st['replaced'][str(path)] = str(put_aside(path)); save_setup(st)
+        print('Your own %s is kept in %s. dev-session uninstall puts it back.' % (short(path), short(st['replaced'][str(path)])))
+    t = path.with_name(path.name + '.tmp'); t.write_bytes(data); t.chmod(mode); t.replace(path)
+    st['files'][str(path)] = sha(data); save_setup(st)
+
+def conf_parts(data):
+    """Lines of a tmux config, with their ends."""
+    return re.findall(rb'[^\n]*\n|[^\n]+', data)
+
+def without_lines(data, backups=()):
+    """data without dev-session's lines. Every other byte stays. backups: copies from before older versions
+    of setup.sh added theirs: an empty line, then the lines, at the end of the file."""
+    out, old = [], False
+    for line in conf_parts(data):
+        bare = line.rstrip(b'\r\n')
+        if bare not in BLOCK + CONF_LINES: out.append(line); continue
+        if bare == CONF_LINES[0] and BLOCK[0] not in data:
+            old = True
+            if out and out[-1] == b'\n': out.pop()
+    rest = b''.join(out)
+    # Without an empty line before them: the last line had no line end, and got one.
+    if old and rest.endswith(b'\n') and rest[:-1] in backups: rest = rest[:-1]
+    return rest
+
+def conf_backups(st):
+    named = (st.get('conf') or {}).get('backup')
+    paths = {str(p) for p in H.glob('.tmux.conf.backup.*') if re.fullmatch(r'\d+', p.suffix[1:])} | ({named} if named else set())
+    return {p: pathlib.Path(p).read_bytes() for p in sorted(paths) if os.path.isfile(p)}
+
+def write_conf(data):
+    """Write ~/.tmux.conf in place: a link, its permissions and its owner stay as they are."""
+    with open(os.path.realpath(CONF), 'wb') as f: f.write(data)
+
+
+TMUX_READ = [*(x for scope in ('s', 'g', 'gw') for x in ('show-options', '-' + scope, ';', 'display-message', '-p', MARK, ';')),
+             *(x for scope in ('g', 'gw') for x in ('show-hooks', '-' + scope, ';', 'display-message', '-p', MARK, ';')),
+             'list-keys', ';', 'display-message', '-p', MARK + '#{config_files}']
+
+class TmuxState:
+    """What a tmux server has set: global options, hooks and keys. Made from the output of TMUX_READ."""
+    def __init__(self, out):
+        parts = re.split('^' + MARK, out, flags=re.M)
+        self.options, self.keys = {}, {}                       # {(set command, flags, name): its lines}, {(table, key): its line}
+        kinds = [('set-option', f) for f in ('s', 'g', 'gw')] + [('set-hook', f) for f in ('g', 'gw')]
+        for (cmd, flags), text in zip(kinds, parts):
+            for line in text.splitlines():
+                if line: self.options.setdefault((cmd, flags, re.split(r'[\[ ]', line, maxsplit=1)[0]), []).append(line)
+        for line in parts[5].splitlines():
+            m = re.match(r'bind-key\s+(?:-r\s+)?-T\s+(\S+)\s+(\S+)\s+(.*)', line)
+            if m: self.keys[m[1], m[2]] = re.sub(r'\s+', ' ', line[:m.start(3)]) + m[3]
+        self.files = [f for f in parts[6].splitlines()[0].split(',') if f]
+        self.notes = {}                                        # {key as printed for people: its note}, in the prefix table
+        for line in (parts[7].splitlines() if len(parts) > 7 else []):
+            key, _, note = line.strip().partition(' ')
+            self.notes[key] = note.strip()
+
+    def option(self, name):
+        """The value of a plain option, as tmux prints it."""
+        return next((lines[0].partition(' ')[2] for (_, _, n), lines in self.options.items() if n == name), '')
+
+    def set_lines(self, key):
+        """tmux commands that set option or hook key to what it is here."""
+        cmd, flags, name = key
+        lines = self.options.get(key, [])
+        if cmd == 'set-hook':
+            return ['set-hook -%su %s' % (flags, name)] + \
+                   ["set-hook -%s '%s' { %s }" % (flags, *x.split(' ', 1)) for x in lines if ' ' in x]
+        out = ['set-option -q%su %s' % (flags, name)]
+        if lines and (lines[0] == name or lines[0].startswith(name + '[')): out.append("set-option -q%s %s ''" % (flags, name))
+        return out + ["set-option -q%s '%s' %s" % (flags, *x.split(' ', 1)) for x in lines if ' ' in x]
+
+    def key_line(self, key):
+        """The tmux command that makes key do what it does here."""
+        if key not in self.keys: return 'unbind-key -q -T %s %s' % key
+        try: note = self.notes.get(shlex.split(key[1])[0]) if key[0] == 'prefix' else None
+        except (ValueError, IndexError): note = None
+        return self.keys[key].replace('bind-key', 'bind-key -N ' + shlex.quote(note), 1) if note else self.keys[key]
+
+
+def scratch_tmux(*files, notes=False):
+    """What a new tmux server would have set with these config files, or else with the user's own: a TmuxState.
+    From a server of its own that is gone afterwards. None if that didn't work."""
+    d = tempfile.mkdtemp(prefix='ds-')
+    tmux = ['tmux', '-S', d + '/s']
+    env = dict(os.environ)
+    # The configuration may look at the environment: use the one the running server has.
+    env.update(x.split('=', 1) for x in tmux_out('show-environment', '-g').splitlines() if re.match(r'[A-Za-z_]\w*=', x))
+    for k in ('TMUX', 'TMUX_PANE'): env.pop(k, None)
+    more = [';', 'display-message', '-p', MARK, ';', 'list-keys', '-N', '-P', '', '-T', 'prefix'] if notes else []
+    try:
+        # One call: with "destroy-unattached on" the server is gone right after it.
+        r = subprocess.run([*tmux, *(x for f in files for x in ('-f', str(f))), 'new-session', '-d', '/bin/sleep 60', ';',
+                            *TMUX_READ, *more], env=env, capture_output=True, text=True, errors='surrogateescape',
+                           stdin=subprocess.DEVNULL, timeout=30)
+        return TmuxState(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, IndexError): return None
+    finally:
+        subprocess.run([*tmux, 'kill-server'], env=env, capture_output=True)
+        shutil.rmtree(d, ignore_errors=True)
+
+def live_tmux():
+    """The TmuxState of the running server, or None."""
+    r = subprocess.run(['tmux', *TMUX_READ], capture_output=True, text=True, errors='surrogateescape')
+    try: return TmuxState(r.stdout) if r.returncode == 0 else None
+    except IndexError: return None
+
+def tmux_lines(lines):
+    """Run tmux commands, written as in a config file, in the running server."""
+    with tempfile.NamedTemporaryFile('w', prefix='ds-', errors='surrogateescape') as f:
+        f.write(''.join(x + '\n' for x in lines)); f.flush()
+        return subprocess.run(['tmux', 'source-file', f.name], capture_output=True, text=True).stderr
+
+def load_config(live, ours, options=(), lines=()):
+    """Load the user's config files in the running server, which has live set, with the result a new server would have.
+    ours: ~/.tmux.conf has dev-session's lines. options, lines: options to put back to tmux's default, and commands
+    to run, first. Returns tmux's error messages."""
+    fresh = scratch_tmux()
+    files = fresh.files if fresh else [str(CONF)]
+    # A server started with -f FILE doesn't read the usual files.
+    usual = {os.path.realpath(f) for f in (*files, CONF)}
+    if any(os.path.exists(f) and os.path.realpath(f) not in usual for f in live.files):
+        files = ([str(CONF)] if ours else []) + [f for f in live.files if os.path.realpath(f) != os.path.realpath(CONF)]
+        fresh = scratch_tmux(*files)
+    errors = tmux_lines([*('%s -%su %s' % k for k in options), *lines])
+    if fresh and fresh.option('destroy-unattached') not in ('', 'off'):
+        # The user's own setting closes every session nobody is attached to. It must not close those that run now.
+        for x in tmux_out('list-sessions', '-F', '#{session_attached} #{session_id}').splitlines():
+            if x.startswith('0 '): tmux_ok('set-option', '-t', x[2:], 'destroy-unattached', 'off')
+    before = live_tmux()
+    for f in files:
+        if os.path.exists(f): errors += subprocess.run(['tmux', 'source-file', f], capture_output=True, text=True).stderr
+    after = live_tmux()
+    # Loading a file again repeats what it adds to an option (set -a): those get the value a new server has.
+    if fresh and before and after:
+        fix = [x for k in sorted({*before.options, *after.options}) if k not in options
+               and before.options.get(k) != after.options.get(k) != fresh.options.get(k) for x in fresh.set_lines(k)]
+        if fix: tmux_lines(fix)
+    return errors
+
+def reload_tmux():
+    """Ctrl+B r and setup: load the config files in the running server. It then has what a new one would have."""
+    live = live_tmux()
+    if not live: return
+    # Lists that config/tmux.conf puts entries in: from the default again, or what the user adds to them repeats.
+    text = (C / 'tmux.conf').read_text() if (C / 'tmux.conf').exists() else ''
+    lists = set(re.findall(r"^set[^\n]*?([a-z-]+)\[\d+\]", text, re.M))
+    errors = load_config(live, True, [k for k in live.options if k[2] in lists])
+    if errors: print(errors, end='')
+
+def key_name(key):
+    """A key of tmux's list-keys as people press it."""
+    table, k = key
+    try: k = shlex.split(k)[0]
+    except (ValueError, IndexError): pass
+    mods, k = re.fullmatch(r'((?:[CSM]-)*)(.+)', k).groups()
+    k = mods.replace('C-', 'Ctrl+').replace('S-', 'Shift+').replace('M-', 'Alt+') + k
+    return 'Ctrl+B ' + k if table == 'prefix' else k if table == 'root' else '%s (%s)' % (k, table)
+
+def show_replaced_keys():
+    """Say which of dev-session's keys the user's own tmux settings replace."""
+    if not shutil.which('tmux'): return
+    plain, ours, fresh = scratch_tmux('/dev/null'), scratch_tmux(C / 'tmux.conf'), scratch_tmux()
+    if not (plain and ours and fresh): return
+    lost = [k for k, line in ours.keys.items() if line != plain.keys.get(k) and line != fresh.keys.get(k)]
+    if lost: print('Your own tmux settings replace these dev-session keys: %s' % ', '.join(key_name(k) for k in lost))
+    prefix = fresh.option('prefix')
+    if prefix != ours.option('prefix'): print('Your tmux prefix is %s: press that where dev-session says Ctrl+B.' % prefix)
+
+def setup(src, packages):
+    """The part of setup.sh that changes files in the home folder and the running tmux."""
+    target = pathlib.Path(os.path.realpath(CONF))
+    data = target.read_bytes() if target.exists() else None
+    if not (os.access(target, os.W_OK) if data is not None else os.access(target.parent, os.W_OK)):
+        raise SystemExit('Cannot write %s, so nothing was installed.' % short(target if data is not None else target.parent))
+    st = setup_state()
+    make_folder(C, st)
+    for d in hook_folders(): make_folder(d, st)
+    st['packages'] = sorted({*st['packages'], *packages})
+    (C / 'source').write_text(str(src) + '\n'); save_setup(st)
+    for path, name, mode, mark in all_files(st):
+        new = (src / name).read_bytes()
+        if name == SKILL[0]:
+            command = path.parent.name if path.name == 'SKILL.md' else path.stem
+            if own_file(st, path, mark) == 'theirs': print('Skipped /%s: %s exists and is not ours' % (command, path)); continue
+            new = re.sub(rb'^name: dev-session$', b'name: ' + command.encode(), new, flags=re.M)
+        put_file(st, path, new, mode, mark)
+    (C / 'local.tmux.conf').touch()
+    setup_conf(st, data)
+    reload_tmux()
+    show_replaced_keys()
+
+def setup_conf(st, data):
+    """Put dev-session's lines at the top of ~/.tmux.conf, so the user's own settings win."""
+    block = b''.join(x + b'\n' for x in (BLOCK[0], *CONF_LINES, BLOCK[1]))
+    lines = [x.rstrip(b'\r\n') for x in conf_parts(data or b'')]
+    if BLOCK[0] in lines and all(x in lines for x in CONF_LINES): return
+    old = CONF_LINES[0] in lines and BLOCK[0] not in lines
+    rest = without_lines(data or b'', conf_backups(st).values())
+    new = block + rest
+    if old and any(x.strip() and not x.lstrip().startswith(b'#') for x in conf_parts(rest)):
+        # Added by an older setup.sh, below the user's settings. Moved only if that makes no difference.
+        now = data if CONF_LINES[1] in lines else data + (b'' if data.endswith(b'\n') else b'\n') + CONF_LINES[1] + b'\n'
+        with tempfile.TemporaryDirectory(prefix='ds-') as d:
+            found = []
+            for i, text in enumerate((now, new)):
+                f = pathlib.Path(d) / str(i); f.write_bytes(text); found.append(scratch_tmux(f))
+        if not all(found) or any(getattr(found[0], x) != getattr(found[1], x) for x in ('options', 'keys')):
+            new = now
+            if not st.get('end_noted'):
+                print("dev-session's lines are below your own settings in ~/.tmux.conf, so they replace yours. They stay there.\n"
+                      'To let yours win, move these lines to the top of the file:')
+                for x in CONF_LINES: print('  ' + os.fsdecode(x))
+                st['end_noted'] = True
+    if 'conf' not in st: st['conf'] = dict(existed=None if old else data is not None)
+    if data and new != data:
+        backup = next(p for p in (H / ('.tmux.conf.backup.%d' % (time.time() + i)) for i in range(999)) if not p.exists())
+        backup.write_bytes(data); backup.chmod(os.stat(CONF).st_mode & 0o777)
+        st['conf'].setdefault('backup', str(backup))
+    save_setup(st)
+    if new != data: write_conf(new)
+
+def hook_folders():
+    """Where platform/restore_hook.py puts the login hook."""
+    if sys.platform == 'darwin': return [H / 'Library/LaunchAgents']
+    if not shutil.which('systemctl'): return []
+    return [pathlib.Path('/etc/systemd/system') if os.getuid() == 0 else H / '.config/systemd/user']
+
+def hook_file():
+    return next((p for p in (d / (HOOK + ('.plist' if sys.platform == 'darwin' else '')) for d in hook_folders()) if p.exists()), None)
+
+def remove_hook():
+    p = hook_file()
+    if not p: return
+    def quiet(*args): subprocess.run(args, capture_output=True)
+    if sys.platform == 'darwin':
+        quiet('launchctl', 'bootout', 'gui/%d/%s' % (os.getuid(), HOOK)); p.unlink()
+        return
+    # Never stop the service: a tmux server that it started at boot would end with it.
+    ctl = ['systemctl'] + ([] if os.getuid() == 0 else ['--user'])
+    quiet(*ctl, 'disable', HOOK); p.unlink()
+    for link in p.parent.glob('*.wants/' + HOOK): link.unlink()
+    quiet(*ctl, 'daemon-reload')
+
+def reset_tmux(live):
+    """Put back tmux's defaults for every key and option dev-session changed in the running server, then load the user's
+    own config. Sessions keep running. Runs after dev-session's lines are out of ~/.tmux.conf."""
+    plain, ours = scratch_tmux('/dev/null', notes=True), scratch_tmux(C / 'tmux.conf', C / 'local.tmux.conf')
+    if not (plain and ours): return False
+    options = [k for k in live.options if k[2].startswith('@dev-session') or plain.options.get(k) != ours.options.get(k)]
+    keys = [k for k in {**plain.keys, **ours.keys} if plain.keys.get(k) != ours.keys.get(k)]
+    for flag, ids in (('', tmux_out('list-sessions', '-F', '#{session_id}')), ('-p', tmux_out('list-panes', '-a', '-F', '#{pane_id}'))):
+        for i in ids.split():
+            names = [x.split(' ')[0] for x in tmux_out('show-options', *([flag] if flag else []), '-t', i).splitlines()]
+            for n in names:
+                if n.startswith('@dev-session'): tmux_ok('set-option', *([flag] if flag else []), '-u', '-t', i, n)
+    errors = load_config(live, False, options, [plain.key_line(k) for k in keys])
+    if errors: print('tmux said, while it loaded your own config:\n' + errors, end='')
+    return True
+
+def uninstall(yes, purge):
+    st, live = setup_state(), live_tmux()
+    source = pathlib.Path((C / 'source').read_text().strip()) if (C / 'source').exists() else None
+    pushed = H / REMOTE_SRC                                # the copy that machine add put on this machine
+    conf = pathlib.Path(os.path.realpath(CONF))
+    data = conf.read_bytes() if conf.is_file() else b''
+    rest = without_lines(data, conf_backups(st).values())
+    existed = (st.get('conf') or {}).get('existed')
+    drop = rest != data and not rest and (existed is False or (existed is None and not CONF.is_symlink()))
+    if rest != data and not os.access(conf, os.W_OK): raise SystemExit('Cannot write %s, so nothing was removed.' % short(conf))
+    if live and not (any(k[2].startswith('@dev-session') for k in live.options) or any('/dev-session' in x for x in live.keys.values())): live = None
+    files = [(p, own_file(st, p, mark)) for p, _, _, mark in all_files(st)]
+    back = {pathlib.Path(p): pathlib.Path(b) for p, b in st['replaced'].items() if os.path.lexists(b)}
+    records_ = [p for p in (*D.glob('*.json'), D / 'tab_order', D / '.lock', D / '.tabs-lock', CANCELLED, MOVED) if p.exists()]
+    settings = [p for p in (C / 'machines.json', C / 'local.tmux.conf', C / 'dev_root') if p.exists() and p.stat().st_size]
+
+    do = []
+    if rest != data: do.append('remove its lines from ~/.tmux.conf; the rest of the file stays as it is' if not drop else
+                               'remove ~/.tmux.conf, which has nothing but its lines')
+    if live: do.append('in the running tmux: put back the keys and settings it changed, and load your own config')
+    if hook_file(): do.append('remove the hook that brings sessions back when you log in')
+    gone = [p for p, what in files if what in ('ours', 'edited')]
+    if gone: do.append('remove ' + ', '.join(short(p) for p in gone))
+    for p in back:
+        if p in gone or not os.path.lexists(p): do.append('put back your own %s' % short(p))
+    if pushed.is_dir(): do.append('remove the copy it was installed from, %s' % short(pushed))
+    if purge and records_: do.append('remove its record of your sessions in %s' % short(D))
+    if purge and settings: do.append('remove ' + ', '.join(short(p) for p in settings))
+    if not do: print('dev-session is not installed on %s.' % os.uname().nodename); return
+    print('This removes dev-session from %s. It will:' % os.uname().nodename)
+    for x in do: print('  - ' + x)
+
+    keep = ['every session and agent that runs now, as ordinary tmux sessions', 'your projects, worktrees and conversations']
+    if not purge and records_: keep.append('its record of your sessions, in %s' % short(D))
+    if not purge and settings: keep.append('your dev-session settings: %s' % ', '.join(short(p) for p in settings))
+    if (D / 'handoffs').is_dir(): keep.append('the transcripts it gave to agents, in %s' % short(D / 'handoffs'))
+    for p, what in files:
+        if what == 'theirs': keep.append('%s, which is not dev-session\'s' % short(p))
+    for p, b in back.items():
+        if p not in gone and os.path.lexists(p): keep.append('the %s you had before, in %s' % (short(p), short(b)))
+    if source and source != pushed and source.is_dir(): keep.append('the repository, in %s' % short(source))
+    programs = [p for p in ('tmux', 'python3') if shutil.which(p)] + [t for t in TOOLS if not missing_tools([t])]
+    if programs: keep.append('programs it uses: ' + ', '.join(programs) + ('. It installed: %s' % ', '.join(st['packages']) if st['packages'] else ''))
+    print('It leaves:')
+    for x in keep: print('  - ' + x)
+    if not purge and (records_ or settings): print('Installing dev-session again picks up its records and settings. To remove them too, add --purge.')
+    ms = machines()
+    if ms:
+        print('These machines still have dev-session. To remove it there, first run:')
+        for m in ms: print('  dev-session uninstall --machine %s' % m)
+    if not yes:
+        ask = 'Nothing was removed. To uninstall without being asked, add --yes.'
+        if not interactive(): raise SystemExit(ask)
+        try: yes = input('Uninstall? [y/N] ').strip().lower() in ('y', 'yes')
+        except (EOFError, KeyboardInterrupt): print()
+        if not yes: print('Nothing was removed.'); return
+
+    print(flush=True)
+    if rest != data:
+        if drop: conf.unlink()
+        else: write_conf(rest)
+    if live and not reset_tmux(live):
+        print("The running tmux could not be put back. It has dev-session's keys until it restarts.")
+    for p, text in conf_backups(st).items():
+        if p != (st.get('conf') or {}).get('backup'): continue
+        if without_lines(text) == rest: os.unlink(p)      # nothing in it that isn't in the file
+    remove_hook()
+    for p, what in files:
+        if what == 'edited': print('%s was changed since it was installed. Your version is in %s' % (short(p), short(put_aside(p, copy=True))))
+        if what in ('ours', 'edited'): p.unlink()
+    for p, b in back.items():
+        if os.path.lexists(p): continue
+        p.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(b), str(p))
+    if pushed.is_dir(): shutil.rmtree(pushed); remove_empty(pushed.parent)
+    for p in (C / 'source', SETUP): p.unlink(missing_ok=True)
+    if (C / 'local.tmux.conf').exists() and not (C / 'local.tmux.conf').stat().st_size: (C / 'local.tmux.conf').unlink()
+    if purge:
+        for p in (*records_, *settings): shutil.rmtree(p) if p.is_dir() else p.unlink()
+        remove_empty(D)
+    remove_empty(REPLACED, C, *(p.parent for p, *_ in FILES if p.name == 'SKILL.md'), *map(pathlib.Path, reversed(st['dirs'])))
+    print('Uninstalled. Your sessions still run; "tmux attach" opens them.' if tmux_ok('list-sessions') else 'Uninstalled.')
+    left = [p for p in conf_backups(st)]
+    if left: print('Backups of ~/.tmux.conf that setup made: ' + ', '.join(short(p) for p in left))
+    if os.path.isdir(REPLACED): print('Files it kept for you: %s' % short(REPLACED))
+    if tmux_ok('-L', 'scratch', 'list-sessions'): print('The scratch terminal (Ctrl+B t) still runs. To end it: tmux -L scratch kill-server')
+    if source and source != pushed and source.is_dir():
+        print('To install it again: bash %s/setup.sh' % short(source))
+        if ms and not purge: print('From there you can still reach your other machines: %s/bin/dev-session uninstall --machine NAME' % short(source))
+
+def remove_empty(*folders):
+    for d in folders:
+        try: os.rmdir(d)
+        except OSError: pass                              # not empty, or not there
+
+def gone_from(m):
+    """True if machine m can be reached and has no dev-session (any more)."""
+    r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'],
+                        as_user(m, shlex.join(['sh', '-lc', 'test -e "${1:-$HOME/.local/bin/dev-session}"', 'sh', m.get('executable') or '']))],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    return r.returncode == 1                              # 255: ssh itself failed
+
+def uninstall_from(name, m):
+    """Uninstall on machine m and take it off the list, or the next upgrade --machine all would install it there again."""
+    code = 0
+    if not gone_from(m):
+        check_uninstall(name, m)
+        code = forward(m, wait=True)
+    if code or not gone_from(m): raise SystemExit(code)   # it failed, or the answer was no
+    ms = machines(); ms.pop(name, None); save_machines(ms)
+    print('%s is no longer in your list of machines. To add it again: dev-session machine add %s %s%s'
+          % (name, name, m['host'], ' --run-as ' + m['run_as'] if m.get('run_as') else ''))
+
+def check_uninstall(name, m):
+    """An older dev-session on machine m would take the word uninstall for a session name."""
+    r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], remote_command(m, ['--help'])],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if 'dev-session uninstall' in r.stdout: return
+    if r.returncode: raise SystemExit('Cannot run dev-session on %s%s' % (name, ': ' + r.stderr.strip() if r.stderr.strip() else ''))
+    raise SystemExit('The dev-session on %s is too old to uninstall itself. First run: dev-session upgrade --machine %s' % (name, name))
+
 EXAMPLES = {   # option: [(command, note)]
     '--claude': [('dev-session api --claude --folder api', '')],
     '--grok': [('dev-session api --grok --folder api', '')],
@@ -1509,6 +1976,7 @@ EXAMPLES = {   # option: [(command, note)]
              ('dev-session move api --to local', 'bring it to this machine')],
     '--with-code': [('dev-session move api --to homeserver --with-code', 'a worktree there, with its branch and changes')],
     '--conversation-only': [('dev-session move api --to homeserver --conversation-only', "in the project's main folder there, as it is")],
+    '--purge': [('dev-session uninstall --purge', 'also remove its records and settings')],
     '--run-as': [('dev-session machine add homeserver me@homeserver --run-as root', '')],
     '--id': [('dev-session set-id api --id CONVERSATION_ID', '')],
 }
@@ -2761,6 +3229,7 @@ def main():
                       'and uncommitted changes, in a worktree there (the default without a terminal or with --yes)')
     code.add_argument('--conversation-only', action='store_true', help="move a session in a worktree without its code: it continues "
                       "in the project's main folder there, as that folder is")
+    p.add_argument('--purge', action='store_true', help='uninstall: also remove the session records, machines and settings')
     p.add_argument('--run-as', metavar='USER', help='machine add: account that owns the sessions')
     p.add_argument('--set-root', metavar='DIR', help="set the machine's project folder (this one, or --machine M)")
     # Hidden: plumbing and rare cases.
@@ -2773,6 +3242,7 @@ def main():
     p.add_argument('--client', help=argparse.SUPPRESS)                     # the tmux client the popup is on
     p.add_argument('--tools-for', choices=list(KEY_TOOLS), help=argparse.SUPPRESS)   # a Ctrl+B key whose tool is missing
     p.add_argument('--move-tab', choices=['left', 'right'], help=argparse.SUPPRESS)   # Ctrl+Shift+Left and Right
+    p.add_argument('--reload', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B r
     p.add_argument('--session', help=argparse.SUPPRESS)                    # the tmux id of the session to move
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
@@ -2788,6 +3258,11 @@ def main():
     if a.move_tab:
         arrange_tabs(move=a.session, step=-1 if a.move_tab == 'left' else 1); return
 
+    if a.reload:
+        reload_tmux(); return
+
+    if cmd == '_setup' and args:                          # setup.sh: the repository, then the programs it installed
+        setup(pathlib.Path(args[0]), args[1:]); return
     if cmd == 'paste':
         if args: p.error('paste takes nothing after it: dev-session paste')
         paste(); return
@@ -2800,6 +3275,8 @@ def main():
         valid(args[0]); move(args[0], a); return
     if a.to: p.error('--to is only for move: dev-session move NAME --to MACHINE')
     if a.with_code or a.conversation_only: p.error('--with-code and --conversation-only are only for move: dev-session move NAME --to MACHINE --with-code')
+    if cmd == 'uninstall' and args: p.error('uninstall takes nothing after it: dev-session uninstall [--machine M] [--yes] [--purge]')
+    if a.purge and cmd != 'uninstall': p.error('--purge is only for uninstall: dev-session uninstall --purge')
     if cmd == 'machine':
         what = args[0] if args else ''
         if what == 'add': not_a_spoke()
@@ -2823,7 +3300,9 @@ def main():
         cmd_list(a.json); return
 
     if a.machine not in (None, 'local'):
-        forward(machine_named(a.machine, machines()))
+        m = machine_named(a.machine, machines())
+        if cmd == 'uninstall': uninstall_from(a.machine, m); return
+        forward(m)
 
     if a.set_root is not None:
         if cmd: p.error('use --set-root on its own, optionally with --machine')
@@ -2837,6 +3316,8 @@ def main():
     if cmd == 'tools':
         if args: p.error('tools takes nothing after it: dev-session tools [--yes]')
         cmd_tools(a.yes); return
+    if cmd == 'uninstall':
+        uninstall(a.yes, a.purge); return
     if cmd == 'restore':
         with Lock(): restore()
         return

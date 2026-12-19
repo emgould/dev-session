@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
+# Installs dev-session, or updates it. The first time it shows what it will change and asks; --yes doesn't ask.
+# "dev-session uninstall" undoes it.
 set -euo pipefail
-if [ $# -gt 0 ]; then echo "setup.sh takes no options"; exit 1; fi
+yes=
+for a in "$@"; do
+ case "$a" in --yes) yes=1 ;; *) echo "setup.sh: unknown option $a. It takes only --yes"; exit 1 ;; esac
+done
 cd "$(dirname "$0")"
 src="$PWD"
 # SSH commands on macOS skip the shell profile that puts Homebrew on PATH.
@@ -10,46 +15,43 @@ if [ "$(uname)" = Darwin ]; then
  done
  export PATH
 fi
-if ! command -v tmux >/dev/null || ! command -v python3 >/dev/null; then
+missing=
+command -v tmux >/dev/null || missing="tmux"
+command -v python3 >/dev/null || missing="$missing python3"
+cfg="$HOME/.config/tmux-session-manager"
+if [ -z "$yes" ] && [ ! -e "$cfg/source" ] && [ ! -e "$cfg/tmux.conf" ]; then
+ echo "This installs dev-session for $(id -un) on $(uname -n). It will:"
+ [ -z "$missing" ] || echo "  - install with $([ "$(uname)" = Darwin ] && echo Homebrew || echo apt):" $missing
+ echo "  - add the commands dev-session and tmux-find to ~/.local/bin"
+ if [ -s "$HOME/.tmux.conf" ]; then
+  echo "  - add 4 lines at the top of ~/.tmux.conf, after backing it up. They load dev-session's keys, status bar"
+  echo "    and settings. Your own settings come after them, so yours win"
+ else
+  echo "  - make ~/.tmux.conf, with 4 lines that load dev-session's keys, status bar and settings"
+ fi
+ echo "  - load them in the tmux that runs now, if there is one. Nothing in it is stopped"
+ echo "  - bring your sessions back when you log in after a reboot"
+ echo "  - add the commands /dev-session and /ds to ~/.claude/skills, for Claude Code and Grok"
+ pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+ [ ! -d "$pi" ] || echo "  - add the same commands to $pi/prompts, for Pi"
+ echo "  - keep its settings in ~/.config/tmux-session-manager"
+ echo 'A file of yours that is in the way is kept. "dev-session uninstall" undoes all this and puts your files back.'
+ if [ ! -t 0 ] || [ ! -t 1 ]; then
+  echo "Nothing was installed. To install without being asked: bash $src/setup.sh --yes"; exit 1
+ fi
+ read -r -p "Install? [y/N] " answer || { echo; answer=; }
+ case "$answer" in [yY]|[yY][eE][sS]) ;; *) echo "Nothing was installed."; exit 1 ;; esac
+fi
+if [ -n "$missing" ]; then
  case "$(uname)" in
  Darwin) brew install tmux python ;;
  Linux) if [ "$(id -u)" = 0 ]; then apt-get update && apt-get install -y tmux python3; else sudo apt-get update && sudo apt-get install -y tmux python3; fi ;;
  *) echo "Install tmux and Python 3 first"; exit 1 ;;
  esac
 fi
-cfg="$HOME/.config/tmux-session-manager"
-mkdir -p "$cfg" "$HOME/.local/bin"
-printf '%s\n' "$src" > "$cfg/source"
-install -m 644 config/tmux.conf "$cfg/tmux.conf"
-install -m 644 config/keys.txt "$cfg/keys.txt"
-install -m 755 bin/dev-session "$HOME/.local/bin/dev-session"
-install -m 755 bin/tmux-find "$HOME/.local/bin/tmux-find"
-# /dev-session and /ds for Claude Code and Grok (Grok also reads ~/.claude/skills), and as
-# prompt templates for Pi if its folder exists.
-# A skill or template of the same name that we did not install is left alone.
-pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-for f in "$HOME"/.claude/skills/{dev-session,ds}/SKILL.md "$pi"/prompts/{dev-session,ds}.md; do
- case "$f" in
- "$pi"/*) [ -d "$pi" ] || continue; s="$(basename "$f" .md)" ;;
- *) s="$(basename "$(dirname "$f")")" ;;
- esac
- if [ -e "$f" ] && ! grep -qx '# /dev-session' "$f"; then
-  echo "Skipped /$s: $f exists and is not ours"; continue
- fi
- mkdir -p "$(dirname "$f")"
- sed "s/^name: dev-session\$/name: $s/" skills/dev-session/SKILL.md > "$f.tmp" && chmod 644 "$f.tmp" && mv "$f.tmp" "$f"
-done
-touch "$HOME/.tmux.conf"
-line="source-file \"$cfg/tmux.conf\""
-if ! grep -Fxq "$line" "$HOME/.tmux.conf"; then
- cp "$HOME/.tmux.conf" "$HOME/.tmux.conf.backup.$(date +%s)"
- printf '\n%s\n' "$line" >> "$HOME/.tmux.conf"
-fi
-touch "$cfg/local.tmux.conf"
-override="source-file \"$cfg/local.tmux.conf\""
-grep -Fxq "$override" "$HOME/.tmux.conf" || printf '%s\n' "$override" >> "$HOME/.tmux.conf"
-if tmux list-sessions >/dev/null 2>&1; then tmux source-file "$HOME/.tmux.conf"; fi
+# Files, ~/.tmux.conf and the running tmux. Not quoted: one word for each program installed above.
+python3 "$src/bin/dev-session" _setup "$src" $missing
 # Restore registered sessions (agents not started) at login/boot.
 python3 "$src/platform/restore_hook.py"
 echo "Installed. Ensure $HOME/.local/bin is on PATH."
-echo 'Ctrl+B then h opens help. Existing sessions were not stopped.'
+echo 'Ctrl+B then h opens help. Existing sessions were not stopped. "dev-session uninstall" undoes the install.'

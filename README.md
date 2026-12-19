@@ -83,7 +83,25 @@ dev-session doctor
 
 Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clone: upgrades and new machines are installed from it.
 
-`setup.sh` installs the `dev-session` command and the shared tmux configuration. It adds one line to your `~/.tmux.conf`, after backing the file up, and installs a login/boot hook that brings your sessions back. It never stops anything that is running, and it is safe to run again.
+The first time, `setup.sh` shows what it will change and asks (`--yes` skips the question). It installs the `dev-session` command and the shared tmux configuration, and a login/boot hook that brings your sessions back. It never stops anything that is running, and it is safe to run again.
+
+**Your own tmux settings win.** Setup backs up your `~/.tmux.conf` and puts four lines at the top, which load dev-session's keys and settings. Everything of yours comes after them and stays in force. A config in `~/.config/tmux/` keeps working too. Setup lists the dev-session keys that yours replace, and says so if your prefix is not Ctrl+B. An older install has its lines at the end of the file; `upgrade` moves them to the top if that changes nothing, and otherwise tells you how.
+
+## Uninstall
+
+```bash
+dev-session uninstall
+```
+
+It lists what it will do and asks first. Then your tmux setup is as it was before:
+
+- Its lines are removed from `~/.tmux.conf`. Everything else in the file stays, also what you changed since.
+- The running tmux gets its own keys and settings back and loads your config again. Every session and agent keeps running, as ordinary tmux sessions.
+- The commands, the login hook and `/ds` (in Claude Code, Grok and Pi) are removed. A file of yours that setup replaced, such as your own `~/.local/bin/tmux-find`, is put back.
+
+Your projects, worktrees and conversations are never touched. Session records, your machines and `local.tmux.conf` are kept, so installing again picks them up; `--purge` removes them too. The repository and programs such as tmux stay.
+
+To remove it from another machine, run `dev-session uninstall --machine NAME` first. That also takes it off your list of machines, so `upgrade --machine all` doesn't install it there again. `--yes` skips the question.
 
 ## Everyday use
 
@@ -108,6 +126,7 @@ Run it as the account that owns your sessions (no `sudo` on macOS). Keep the clo
 | `dev-session machine list` | Registered machines and whether each is reachable |
 | `dev-session upgrade [--machine all]` | Update this machine, and optionally all the others |
 | `dev-session doctor` | Check what's installed |
+| `dev-session uninstall [--machine NAME] [--purge]` | [Remove dev-session](#uninstall) and put your tmux setup back. Sessions keep running |
 | `dev-session tools` | List the [optional tools](#optional-tools) the Ctrl+B keys use, and install the missing ones |
 
 Add `--machine NAME` to run any session command on another machine:
@@ -140,12 +159,12 @@ Press **Ctrl+B**, release it, then press:
 | `W` | Size this window for the terminal you used last, instead of the largest |
 | `d` | Detach. Everything keeps running |
 | `t` | Scratch terminal in a popup. Press again to hide it; it keeps running |
-| `f` / `F` | [Find a file](#find-files) in this folder / in the folders you listed, and open it ([fd and fzf](#optional-tools)) |
+| `f` / `F` | [Find a file](#find-files) in this project / in your home folder or the folders you list, and open it ([fd and fzf](#optional-tools)) |
 | `y` | Files in a popup ([yazi](#optional-tools)) |
 | `b` | Files beside the current pane ([yazi](#optional-tools)). Press again to close them |
 | `v` | Type a file name and open it in Vim ([vim](#optional-tools)) |
 | `g` | Type a Markdown file name and show it beside the current pane ([glow](#optional-tools)) |
-| `r` | Reload the tmux config |
+| `r` | Reload your tmux config |
 
 Ctrl+B `?` replaces tmux's own key list; Ctrl+B `:` then `list-keys` still shows it. `t`, `r`, `f`, `g`, `<`, `>` and `-` replace tmux's clock, redraw, find-window, (in newer tmux) window-move, window and pane menus, and delete-buffer keys. Windows and panes are numbered from 1.
 
@@ -173,7 +192,7 @@ Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option 
 
 ### Find files
 
-Ctrl+B `f` finds files and folders by name in the current pane's folder. Type part of the name; the right side shows the file. Keys in the list:
+Ctrl+B `f` finds files and folders by name in the Git project the current pane is in, or else in the pane's folder. Type part of the name; the right side shows the file. Keys in the list:
 
 | Key | Action |
 | --- | --- |
@@ -183,7 +202,7 @@ Ctrl+B `f` finds files and folders by name in the current pane's folder. Type pa
 | Ctrl+F | Back to normal search |
 | Esc | Close |
 
-Ctrl+B `F` searches the folders you list in `.tmux.find.conf`, in the folder the session started in. Without that file it uses `~/.local/bin/tmux.find.conf`. One folder a line:
+Ctrl+B `F` searches your home folder (without `~/Library` on a Mac). To search other folders instead, list them in `.tmux.find.conf` in the folder the session started in, or in `~/.local/bin/tmux.find.conf` for every session. One folder a line:
 
 ```
 # folders to search
@@ -364,7 +383,8 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `~/.local/bin/dev-session` | The command |
 | `~/.local/share/dev-session/` | One record per session |
 | `~/.config/tmux-session-manager/machines.json` | Your registered machines |
-| `~/.config/tmux-session-manager/local.tmux.conf` | Your own tmux tweaks for this machine |
+| `~/.config/tmux-session-manager/local.tmux.conf` | Your own tmux tweaks for this machine. Loaded after dev-session's settings and before the rest of your `~/.tmux.conf` |
+| `~/.config/tmux-session-manager/installed.json`, `replaced/` | What setup changed, and the files of yours it replaced, for `uninstall` |
 | `~/.local/bin/tmux-find` | Ctrl+B `f` and `F`. Your folders for `F` go in `.tmux.find.conf` or `~/.local/bin/tmux.find.conf`, which upgrades leave alone |
 | `~/.config/tmux-session-manager/keys.txt` | The Ctrl+B `?` cheat sheet |
 | `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |

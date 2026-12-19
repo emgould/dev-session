@@ -31,4 +31,4 @@ Only the latest version on `main` gets security fixes. Update with `dev-session 
 - Files written with permissions that are too open (session records, `machines.json`).
 - Anything in `setup.sh`, `machine add` or `upgrade` that runs code or changes files it shouldn't.
 
-Out of scope: problems in tmux, SSH, Tailscale, Claude Code or Grok themselves. Please report those to their projects.
+Out of scope: problems in tmux, SSH, Tailscale, Claude Code, Grok or Pi themselves. Please report those to their projects.

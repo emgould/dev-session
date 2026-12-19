@@ -32,6 +32,8 @@ if [ -z "$yes" ] && [ ! -e "$cfg/source" ] && [ ! -e "$cfg/tmux.conf" ]; then
  echo "  - load them in the tmux that runs now, if there is one. Nothing in it is stopped"
  echo "  - bring your sessions back when you log in after a reboot"
  echo "  - add the commands /dev-session and /ds to ~/.claude/skills, for Claude Code and Grok"
+ pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+ [ ! -d "$pi" ] || echo "  - add the same commands to $pi/prompts, for Pi"
  echo "  - keep its settings in ~/.config/tmux-session-manager"
  echo 'A file of yours that is in the way is kept. "dev-session uninstall" undoes all this and puts your files back.'
  if [ ! -t 0 ] || [ ! -t 1 ]; then

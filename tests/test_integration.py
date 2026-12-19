@@ -43,10 +43,80 @@ AGENT = r'''me=$(basename "$0")
 [ -e "$STUB_LOG/$me-runs" ] && { mv "$STUB_LOG/$me-runs" "$STUB_LOG/$me-ran"; sh "$STUB_LOG/$me-ran"; }
 exec sleep 600
 '''
+# Like the real pi for the options dev-session uses: which conversation it opens, when it writes the file, and what it
+# refuses. It writes a last line when it is closed, if pi-last-words exists, and hides its arguments as pi does (--session).
+PI = '#!' + sys.executable + r'''
+import glob, json, os, re, signal, subprocess, sys, time, uuid
+args, logs, o, said = sys.argv[1:], os.environ['STUB_LOG'], {}, []
+with open(logs + '/pi.log', 'a') as f: f.write(''.join(x + '\n' for x in [*args, '--END--']))
+if os.path.exists(logs + '/pi-fails') or os.path.exists(os.environ['HOME'] + '/pi-broken'): sys.exit('pi is broken')
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == '--': said += args[i + 1:]; break
+    if a in ('--name', '--session-id', '--session', '--fork', '--mode'): o[a] = args[i + 1]; i += 1
+    elif a in ('--offline', '--no-extensions'): pass
+    elif a[0] in '-@': sys.exit('Unknown option: ' + a)
+    else: said.append(a)
+    i += 1
+if any(x[0] == '@' for x in said): sys.exit('File not found')
+if '--session-id' in o and '--session' in o: sys.exit('--session-id cannot be combined with --session')
+agent = os.environ.get('PI_CODING_AGENT_DIR') or os.environ['HOME'] + '/.pi/agent'
+cwd, own = os.getcwd(), os.environ.get('PI_CODING_AGENT_SESSION_DIR')
+folder = own or '%s/sessions/--%s--' % (agent, re.sub(r'[/:]', '-', cwd[1:]))
+def header(f):
+    with open(f) as x: return json.loads(x.readline())
+def find(cid, where):
+    return next((f for f in glob.glob(glob.escape(where) + '/*.jsonl') if header(f)['id'] == cid and (not own or header(f)['cwd'] == cwd)), None)
+def new(cid, parent=None):
+    h = dict(type='session', version=3, id=cid, timestamp='2026-01-01T00:00:00.000Z', cwd=cwd)
+    if parent: h['parentSession'] = parent
+    os.makedirs(folder, exist_ok=True)
+    return '%s/%s_%s.jsonl' % (folder, time.strftime('%Y-%m-%dT%H-%M-%S-000Z'), cid), h
+def entry(**kw):
+    last = None
+    for line in open(path):
+        try: last = json.loads(line).get('id')
+        except ValueError: pass
+    if sum(1 for _ in open(path)) == 1: last = None
+    with open(path, 'a') as f: f.write(json.dumps(dict(id=uuid.uuid4().hex[:8], parentId=last, **kw)) + '\n')
+cid, path = o.get('--session-id') or str(uuid.uuid4()), None
+if '--fork' in o:
+    if find(cid, folder): sys.exit("Session already exists with id '%s'" % cid)
+    if not os.path.exists(o['--fork']): sys.exit('Cannot fork: source session file is empty or invalid')
+    lines = open(o['--fork']).read().splitlines(True)
+    path, h = new(cid, o['--fork'])
+    with open(path, 'w') as f: f.write(json.dumps(h) + '\n' + ''.join(lines[1:]))
+elif '--session' in o:
+    path = o['--session'] if '/' in o['--session'] else next((f for d in glob.glob(agent + '/sessions/*') for f in [find(o['--session'], d)] if f), None)
+    if not path or not os.path.exists(path): sys.exit('No session found matching ' + o['--session'])
+    cid, cwd = header(path)['id'], header(path)['cwd']
+    if not os.path.isdir(cwd): print('Session folder is gone. Continue, fork or cancel?')
+else:
+    path = find(cid, folder)
+    if not path: print("Warning: No project session found with id '%s'; creating a new session with that id." % cid, file=sys.stderr)
+if o.get('--mode') == 'json':
+    print(json.dumps(header(path) if path else new(cid)[1])); sys.exit(0)
+for text in said:
+    if not path:
+        path, h = new(cid)
+        with open(path, 'x') as f: f.write(json.dumps(h) + '\n')
+    entry(type='message', message=dict(role='user', content=[dict(type='text', text=text)]))
+def close(*_):
+    if path and os.path.exists(logs + '/pi-last-words'):
+        time.sleep(0.5); entry(type='message', message=dict(role='assistant', content=[dict(type='text', text='Last words.')]))
+    sys.exit(129)
+signal.signal(signal.SIGHUP, close)
+open(logs + '/pi-ready', 'a').write(cid + '\n')
+runs = logs + '/pi-runs'
+if os.path.exists(runs): os.rename(runs, logs + '/pi-ran'); subprocess.run(['sh', logs + '/pi-ran'])
+while True: signal.pause()
+'''
 STUBS = {
     'claude': LOG + AGENT,                       # agents stay alive like the real thing
     # grok export ID: Markdown from grok-export-ID.md, as the real one prints it
     'grok': LOG + '[ "$1" = export ] && { cat "$STUB_LOG/grok-export-$2.md" 2>/dev/null; exit; }\n' + AGENT,
+    'pi': PI,
     'ssh': SSH,
     'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
     'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
@@ -105,7 +175,7 @@ class Env(unittest.TestCase):
             p.chmod(0o755)
         (self.tmp / 'py').mkdir(); (self.tmp / 'py/sitecustomize.py').write_text(SITECUSTOMIZE)
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_'))}
+               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_', 'PI_'))}
         env.update(HOME=str(self.home), TMUX_TMPDIR=str(self.sock),
                    REMOTE_HOME=str(self.rhome), REMOTE_TMUX_TMPDIR=str(self.rsock),
                    STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''), PYTHONPATH=str(self.tmp / 'py'),
@@ -648,7 +718,7 @@ class UsageErrors(Env):
         r = self.ds('api', 'extra', ok=False)                  # nothing specific to show: the commands
         self.assertIn('Usage:', r.stderr)
         self.assertIn('  dev-session machine list', r.stderr)
-        self.assertIn('Choose one: --claude, --grok or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
+        self.assertIn('Choose one: --claude, --grok, --pi or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
 
     def test_errors_with_examples_skip_the_command_list(self):
@@ -659,7 +729,7 @@ class UsageErrors(Env):
     def test_mistyped_command_does_not_start_a_session(self):
         r = self.ds('lst', '--detach', ok=False)
         self.assertIn('Did you mean: dev-session list', r.stderr)
-        self.assertIn('add --claude, --grok, --terminal or --folder', r.stderr)
+        self.assertIn('add --claude, --grok, --pi, --terminal or --folder', r.stderr)
         self.assertIn('Did you mean: dev-session stop api?', self.ds('stpo', 'api', ok=False).stderr)
         self.assertIn('options start with --', self.ds('api', 'extra', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
@@ -710,6 +780,7 @@ class UsageErrors(Env):
             return self.ds(name, *args, '--inherit', agent, '--machine', 'local', '--detach', ok=ok)
         def made(name): v = self.record(name); return v['agent'], v['cwd']
         ds('one'); self.assertEqual(made('one'), ('claude', str(self.dev / 'one')))
+        ds('three', agent='pi'); self.assertEqual(made('three'), ('pi', str(self.dev / 'three')))
         ds('two', agent='grok'); self.assertEqual(made('two'), ('grok', str(self.dev / 'two')))
         ds('plain', '--terminal'); self.assertEqual(made('plain'), ('shell', str(self.dev / 'plain')))
         ds('asked', '--grok', '--folder', 'other'); self.assertEqual(made('asked'), ('grok', str(self.dev / 'other')))
@@ -1444,7 +1515,7 @@ class SwitchAgent(Env):
     def test_refusals_change_nothing(self):
         self.start_claude(); self.ds('plain', '--detach')
         before = (self.sessions(), self.record('work'), self.record('plain'))
-        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok. Did you mean grok?'),
+        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok, pi. Did you mean grok?'),
                            (('claude', 'work'), 'work already runs Claude Code'),
                            (('grok', 'plain'), 'plain is a plain terminal'),
                            (('grok', 'nope'), 'No session'),
@@ -1461,6 +1532,7 @@ class SwitchAgent(Env):
     def test_agent_that_does_not_start_puts_the_old_one_back(self):
         cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember KITE.')); before = self.record('work')
         (self.logs / 'grok-fails').touch()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
         r = self.ds('switch-agent', 'grok', 'work', ok=False)
         self.assertIn('Not switched: Grok stopped as soon as it started. work runs Claude Code again', r.stderr)
         self.assertEqual(self.record('work'), before)
@@ -1486,14 +1558,13 @@ class SwitchAgent(Env):
         self.assertIn('(Nothing was said yet.)', self.handoff(argv))
         self.assertIn('Switching work from Claude Code to Grok.', out.read_text())
         self.assertEqual(self.sessions(), {'work'})
-        # Grok, not the placeholder, runs in the pane. Not by its process name: on Linux the pane's
-        # foreground process is the sh that tmux runs the command with.
+        # Grok, not the placeholder, runs in the pane. Not by its process name: the stub is a shell script.
         seen = []
         def grok_runs():
             seen[:] = [self.tmux('display-message', '-p', '-t', '=work:',
                                  '#{pane_dead}|#{pane_current_command}|#{pane_start_command}').stdout.strip()]
             dead, _, start = seen[0].split('|', 2)
-            return dead == '0' and start.strip('"').startswith('grok ') and 'switch-agent:' in start
+            return dead == '0' and re.match(r'"?exec \S*/grok ', start) and 'switch-agent:' in start
         try: wait_for(grok_runs, what='grok running')
         except AssertionError: self.fail('pane: %s; grok calls: %s' % (seen, self.calls('grok')))
 
@@ -1927,6 +1998,25 @@ class MoveCode(Move):
         self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); self.assertEqual(self.g('box', 'branch', '--show-current', folder='shop-wt-g'), 'g')
         v = self.rec('box', 'g'); self.assertEqual((v['agent'], v['cwd']), ('grok', str(there)))
         self.assertEqual(self.log('grok')[-1], ['--session-id', v['conversation_id']]); self.assertEqual(self.live('box'), {'g'})
+        self.ds('move', 'g', '--to', 'local', '--yes')                             # back over the code it left, with another conversation ID
+        self.assertEqual(self.live('local'), {'api', 'g'}); self.assertEqual((w / 'README').read_text(), 'uncommitted\n')
+
+    def test_pi_session_moves_with_its_code_and_back(self):
+        self.ds('p', '--pi', '--wt', '--folder', 'shop', '--detach'); self.wait_log('pi', 1)
+        cid, w = self.record('p')['conversation_id'], self.dev / 'shop-wt-p'
+        first = pi_write(self.home, w, cid, *pi_talk('PELICAN.')); before = first.read_bytes()
+        (w / 'README').write_text('uncommitted\n')
+        out = self.ds('move', 'p', '--to', 'box', '--yes').stdout
+        self.assertIn('code p at', out); self.assertIn('Pi continues a full copy of the conversation there', out)
+        there = self.rhome / 'dev/shop-wt-p'; v = self.rec('box', 'p')
+        self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); self.assertEqual((v['agent'], v['cwd']), ('pi', str(there)))
+        copy, = pi_files(self.rhome, v['conversation_id'])
+        self.assertEqual(json.loads(copy.read_text().splitlines()[0])['cwd'], str(there)); self.assertIn('PELICAN.', copy.read_text())
+        (there / 'README').write_text('changed there\n')
+        self.ds('move', 'p', '--to', 'local', '--yes')
+        back = self.record('p'); self.assertEqual(back['cwd'], str(w)); self.assertEqual((w / 'README').read_text(), 'changed there\n')
+        self.assertEqual(len({cid, v['conversation_id'], back['conversation_id']}), 3); self.assertEqual(first.read_bytes(), before)
+        self.assertIn('PELICAN.', pi_files(self.home, back['conversation_id'])[0].read_text())
 
     def test_other_worktrees_inside_the_folder_stay(self):
         self.g('local', 'worktree', 'add', '-q', '-b', 'inner', str(self.wt('local') / 'trees/inner'))
@@ -1989,6 +2079,258 @@ class MoveCode(Move):
         self.move('local'); self.assert_there('box', 'local')
 
 
+def pi_files(home, cid):
+    return sorted((home / '.pi/agent/sessions').glob('*/*_%s.jsonl' % cid))
+
+def pi_write(home, cwd, cid, *entries, folder=None):
+    """pi's saved conversation: the header, then entries. One without an id gets one, below the entry before it."""
+    last, lines = None, [json.dumps(dict(type='session', version=3, id=cid, cwd=str(cwd)))]
+    for i, e in enumerate(entries):
+        if isinstance(e, dict):
+            e = dict(dict(id='e%d' % i, parentId=last), **e); last = e['id']; e = json.dumps(e)
+        lines.append(e)
+    d = folder or home / '.pi/agent/sessions' / ('--%s--' % str(cwd)[1:].replace('/', '-')); d.mkdir(parents=True, exist_ok=True)
+    f = d / ('2026-01-01T00-00-00-000Z_%s.jsonl' % cid); f.write_text('\n'.join(lines) + '\n')
+    return f
+
+def pi_msg(role, *blocks, **kw):
+    return dict(type='message', message=dict(role=role, content=[dict(type='text', text=b) if isinstance(b, str) else b for b in blocks], **kw))
+
+def pi_talk(word):
+    return (pi_msg('system', 'SYSTEM PROMPT'), pi_msg('user', 'Remember %s' % word),
+            pi_msg('assistant', dict(type='thinking', thinking='SECRET THOUGHT'), dict(type='toolCall', id='c1', name='bash', arguments=dict(command='echo hi'))),
+            pi_msg('toolResult', 'hi\nmore', toolCallId='c1', toolName='bash', isError=False), pi_msg('assistant', 'Noted %s' % word))
+
+
+class Pi(Env):
+    """Pi as an agent: start, resume, where its conversations are, and how they are read."""
+    def start(self, *args):
+        self.ds('p', '--pi', *args, '--detach')
+        self.wait_log('pi', 1)
+        return self.record('p')['conversation_id']
+
+    def restart(self, env=None):
+        """Stop and start: the arguments pi gets."""
+        count = len(self.log('pi')); self.ds('stop', 'p', '--yes'); self.ds('p', '--detach', env=env)
+        return self.wait_log('pi', count + 1)[-1]
+
+    def turns(self, cid, **env):
+        code = ('import importlib.machinery as m, importlib.util as u, json, sys; l = m.SourceFileLoader("ds", sys.argv[1]);'
+                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s); print(json.dumps(s.AGENTS["pi"].turns(sys.argv[2])))')
+        return json.loads(self.run_python(code, str(BIN), cid, **env))
+
+    def run_python(self, code, *args, **env):
+        return subprocess.run([sys.executable, '-B', '-c', code, *args], env=dict(self.env, **env), check=True, capture_output=True, text=True).stdout
+
+    def test_start_stop_and_resume(self):
+        cid = self.start('--folder', 'my project'); uuid.UUID(cid)
+        self.assertEqual(self.log('pi'), [['--name', 'p', '--session-id', cid]])
+        self.assertEqual(self.restart(), ['--name', 'p', '--session-id', cid])       # never used: nothing saved
+        self.assertEqual(pi_files(self.home, cid), [])
+        f = pi_write(self.home, self.dev / 'my project', cid, *pi_talk('PELICAN.')); before = f.read_bytes()
+        self.assertEqual(self.restart(), ['--session', str(f)])
+        wait_for(lambda: (self.logs / 'pi-ready').read_text().split() == [cid] * 3, what='pi opened the conversation')
+        self.assertEqual(f.read_bytes(), before)
+
+    def test_restored_after_a_reboot(self):
+        cid = self.start(); f = pi_write(self.home, self.dev / 'p', cid, *pi_talk('PELICAN.'))
+        self.kill_server(); self.ds('restore')
+        wait_for(lambda: 'Pi was stopped by a reboot' in self.tmux('capture-pane', '-p', '-t', '=p:').stdout, what='placeholder')
+        self.assertEqual(len(self.log('pi')), 1)
+        self.ds('p', '--detach'); self.assertEqual(self.wait_log('pi', 2)[-1], ['--session', str(f)])
+
+    def test_other_places_for_conversations(self):
+        cid = self.start(); self.assertEqual(self.restart()[0], '--name'); work = self.dev / 'p'
+        own = self.tmp / 'own sessions'; f = pi_write(self.home, work, cid, *pi_talk('ONE.'), folder=own)
+        self.assertEqual(self.restart(dict(self.env, PI_CODING_AGENT_SESSION_DIR=str(own))), ['--session', str(f)])
+        (self.home / '.pi/agent').mkdir(parents=True, exist_ok=True); settings = self.home / '.pi/agent/settings.json'
+        settings.write_text('not json'); self.assertEqual(self.restart()[0], '--name')
+        settings.write_text(json.dumps(dict(sessionDir=str(own)))); self.assertEqual(self.restart(), ['--session', str(f)])
+        settings.unlink(); rel = pi_write(self.home, work, cid, *pi_talk('TWO.'), folder=work / '.pi/talks')
+        (work / '.pi/settings.json').write_text(json.dumps(dict(sessionDir='.pi/talks'))); self.assertEqual(self.restart(), ['--session', str(rel)])
+        (work / '.pi/settings.json').unlink(); agent = self.tmp / 'pi-home'
+        f = pi_write(self.home, work, cid, *pi_talk('THREE.'), folder=agent / 'sessions/--x--')
+        self.assertEqual(self.restart(dict(self.env, PI_CODING_AGENT_DIR=str(agent))), ['--session', str(f)])
+
+    def test_a_file_pi_cannot_open_does_not_count(self):
+        cid = self.start(); f = pi_write(self.home, self.dev / 'p', cid, *pi_talk('PELICAN.'))
+        f.write_text('broken\n'); self.assertEqual(self.restart(), ['--name', 'p', '--session-id', cid])
+        f.write_text(''); self.assertEqual(self.restart(), ['--name', 'p', '--session-id', cid])
+
+    def test_adopt_and_set_id(self):
+        self.tmux('new-session', '-d', '-s', 'old', '-c', str(self.dev)); self.ds('adopt', 'old', '--pi'); self.ds('stop', 'old', '--yes')
+        self.assertIn('No Pi conversation ID', self.ds('old', '--detach', ok=False).stderr)
+        f = pi_write(self.home, self.dev, 'my-talk', *pi_talk('PELICAN.'))
+        self.ds('set-id', 'old', '--id', 'my-talk'); self.ds('old', '--detach')
+        self.assertEqual(self.wait_log('pi', 1)[-1], ['--session', str(f)])
+
+    def test_doctor_finds_pi_where_its_installer_puts_it(self):
+        self.assertRegex(self.ds('doctor').stdout, r'(?m)^pi +%s$' % re.escape(str(self.tmp / 'stubs/pi')))
+        bin_ = self.home / '.pi/agent/bin'; bin_.mkdir(parents=True); shutil.move(str(self.tmp / 'stubs/pi'), str(bin_ / 'pi'))
+        path = os.pathsep.join(d for d in self.env['PATH'].split(os.pathsep) if not os.access(os.path.join(d, 'pi'), os.X_OK))
+        env = dict(self.env, PATH=path)
+        self.assertRegex(self.ds('doctor', env=env).stdout, r'(?m)^pi +%s$' % re.escape(str(bin_ / 'pi')))
+        # A tmux server from before pi was installed doesn't have that folder on its PATH.
+        subprocess.run(['tmux', 'new-session', '-d', '-s', 'old'], env=env, check=True, cwd=self.home)
+        self.ds('p', '--pi', '--detach', env=env); self.wait_log('pi', 1); self.assertIn('p', self.sessions())
+
+    def test_turns_follow_the_active_branch(self):
+        cid = str(uuid.uuid4())
+        pi_write(self.home, self.dev, cid,
+                 dict(type='model_change', modelId='m'), pi_msg('system', 'SYSTEM PROMPT'), pi_msg('user', 'First.'),
+                 dict(pi_msg('assistant', 'Fork here.'), id='here'),
+                 pi_msg('user', 'ABANDONED.'), pi_msg('assistant', 'ABANDONED TOO.'),
+                 dict(type='branch_summary', parentId='here', fromId='e5', summary='We tried otters.'),
+                 pi_msg('user', '<skill name="tidy" location="/x">\nSKILL TEXT\n</skill>\n\nthe desk'),
+                 '{broken', '[1]', '"text"',
+                 pi_msg('assistant', dict(type='thinking', thinking='SECRET'), 'Working.', dict(type='toolCall', id='c1', name='bash', arguments=dict(command='ls')),
+                        dict(type='toolCall', id='c2', name='read', arguments=dict(path='notes.txt'))),
+                 pi_msg('toolResult', 'No such file', toolCallId='c2', isError=True), pi_msg('toolResult', 'a\nb', toolCallId='c1'),
+                 dict(type='compaction', summary='COMPACTED', firstKeptEntryId='here'),
+                 dict(type='message', message=dict(role='bashExecution', command='make', output='done\n', exitCode=0)),
+                 dict(type='message', message=dict(role='bashExecution', command='hidden', output='x', exitCode=0, excludeFromContext=True)),
+                 dict(type='custom_message', customType='x', content='INJECTED'), dict(type='unheard_of', what=1),
+                 dict(type='message', message=dict(role='user', content='Plain text.')), dict(type='label', targetId='here', label='x'))
+        self.assertEqual(self.turns(cid), [
+            dict(role='user', text='First.'),
+            dict(role='assistant', text='Fork here.\n\n(Summary of another branch of the conversation) We tried otters.'),
+            dict(role='user', text='/skill:tidy the desk'), dict(role='assistant', text='Working.'),
+            dict(role='tools', text='bash: ls → a\nread: notes.txt → error: No such file\n!: make → done'),
+            dict(role='user', text='Plain text.')])
+
+    def test_turns_of_broken_and_old_files(self):
+        one, two, three = (str(uuid.uuid4()) for _ in range(3))
+        f = pi_write(self.home, self.dev, one, *(pi_msg('user' if i % 2 else 'assistant', 'turn %d' % i) for i in range(6)))
+        lines = f.read_text().splitlines(); lines[3] = lines[3][:20]; f.write_text('\n'.join(lines))        # a line that was cut off
+        self.assertEqual([t['text'] for t in self.turns(one)], ['turn 0', 'turn 1\n\nturn 3', 'turn 4', 'turn 5'])
+        d = f.parent / ('x_%s.jsonl' % two)                                           # from before pi had branches
+        d.write_text('\n'.join(json.dumps(x) for x in (dict(type='session', id=two), dict(type='message', message=dict(role='user', content='Hi')),
+                                                        dict(type='message', message=dict(role='assistant', content=[dict(type='text', text='Hello')])))))
+        self.assertEqual([t['text'] for t in self.turns(two)], ['Hi', 'Hello'])
+        pi_write(self.home, self.dev, three, dict(pi_msg('user', 'loop'), id='a', parentId='b'), dict(pi_msg('assistant', 'pool'), id='b', parentId='a'))
+        self.assertEqual([t['text'] for t in self.turns(three)], ['loop', 'pool'])      # entries that name each other
+        self.assertIsNone(self.turns(str(uuid.uuid4())))
+
+    def test_our_own_command_is_shown_as_typed(self):
+        text = (ROOT / 'skills/dev-session/SKILL.md').read_text().split('---\n', 2)[2].replace('$ARGUMENTS', 'switch-agent grok')
+        cid = str(uuid.uuid4()); pi_write(self.home, self.dev, cid, pi_msg('user', text))
+        self.assertEqual(self.turns(cid), [dict(role='user', text='/dev-session switch-agent grok')])
+
+
+class PiSwitch(SwitchAgent):
+    """switch-agent with Pi, in every direction."""
+    for _t in [t for t in dir(SwitchAgent) if t.startswith('test_')]: locals()[_t] = None      # those don't run again here
+    del _t
+
+    def switched(self, agent, count):
+        self.ds('switch-agent', agent, 'work')
+        return wait_for(lambda: len(self.calls(agent)) >= count and self.calls(agent), what=agent)[-1]
+
+    def pi_file(self): return pi_files(self.home, self.record('work')['conversation_id'])[0]
+
+    def add(self, f, *messages):
+        with f.open('a') as x:
+            for m in messages:
+                last = json.loads(f.read_text().splitlines()[-1])['id']
+                x.write(json.dumps(dict(m, id=uuid.uuid4().hex[:8], parentId=last)) + '\n'); x.flush()
+
+    def test_claude_to_pi_and_back_and_again(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'))
+        argv = self.switched('pi', 1); pid = self.record('work')['conversation_id']
+        self.assertEqual(argv[:5], ['--name', 'work', '--session-id', pid, '--'])
+        text = self.handoff(argv); self.assertIn('from Claude Code to Pi', text); self.assertIn('Remember PELICAN.', text)
+        wait_for(lambda: pi_files(self.home, pid), what='the first message saved')
+        self.add(self.pi_file(), pi_msg('assistant', 'Summary.'), pi_msg('user', 'Now OTTER.'),
+                 pi_msg('assistant', dict(type='toolCall', id='1', name='edit', arguments=dict(path='notes.txt'))), pi_msg('toolResult', 'ok', toolCallId='1'))
+        f = self.pi_file(); before = f.read_bytes()
+        argv = self.switched('claude', 2); self.assertEqual(argv[:2], ['--resume', cid])
+        text = self.handoff(argv); self.assertIn('Now OTTER.', text); self.assertIn('- edit: notes.txt → ok', text)
+        for old in ('Remember PELICAN.', 'taking over'): self.assertNotIn(old, text)
+        self.assertEqual(f.read_bytes(), before)                            # only read
+        self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'), ('user', '%s back' % self.HANDOFF), ('assistant', 'And HERON.'))
+        argv = self.switched('pi', 2); self.assertEqual(argv[:3], ['--session', str(f), '--'])         # its own conversation
+        text = self.handoff(argv); self.assertIn('And HERON.', text); self.assertNotIn('OTTER', text)
+
+    def test_grok_to_pi_and_back(self):
+        self.ds('work', '--grok', '--detach'); self.wait_log('grok', 1); gid = self.record('work')['conversation_id']
+        self.grok_said(gid, '## User\n\nRemember KITE.\n')
+        self.assertIn('Remember KITE.', self.handoff(self.switched('pi', 1)))
+        pid = self.record('work')['conversation_id']; wait_for(lambda: pi_files(self.home, pid), what='the first message saved')
+        self.add(self.pi_file(), pi_msg('assistant', 'Saw KITE, and a WREN.'))
+        argv = self.switched('grok', 2); self.assertEqual(argv[:2], ['--resume', gid]); self.assertIn('a WREN.', self.handoff(argv))
+
+    def test_waits_for_the_last_lines(self):
+        self.ds('work', '--pi', '--detach'); cid = self.record('work')['conversation_id']
+        wait_for(lambda: (self.logs / 'pi-ready').exists(), what='pi')
+        pi_write(self.home, self.dev / 'work', cid, pi_msg('user', 'Remember KITE.')); self.ds('stop', 'work', '--yes'); self.ds('work', '--detach')
+        wait_for(lambda: len((self.logs / 'pi-ready').read_text().split()) >= 2, what='pi again'); (self.logs / 'pi-last-words').touch()
+        self.assertIn('Last words.', self.handoff(self.switched('claude', 1)))
+
+    def test_pi_that_does_not_start_puts_the_old_one_back(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'x')); before = self.record('work'); (self.logs / 'pi-fails').touch()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
+        self.assertIn('Pi stopped as soon as it started', self.ds('switch-agent', 'pi', 'work', ok=False).stderr)
+        self.assertEqual(self.record('work'), before)
+
+
+class PiMove(Move):
+    """move of a Pi session: pi forks the copy into the folder there, under a new ID."""
+    for _t in [t for t in dir(Move) if t.startswith('test_')]: locals()[_t] = None             # those don't run again here
+    del _t
+
+    def begin(self, folder='api', save=True):
+        for k in self.homes: (self.homes[k][2] / folder).mkdir()
+        self.ds('api', '--pi', '--folder', folder, '--detach'); self.wait_log('pi', 1)
+        cid = self.rec('local')['conversation_id']
+        if save: pi_write(self.home, self.dev / folder, cid, *pi_talk('PELICAN.'))
+        return cid
+
+    def test_there_and_back_in_a_folder_with_spaces(self):
+        cid = self.begin('my project'); first, = pi_files(self.home, cid); before = first.read_bytes()
+        out = self.ds('move', 'api', '--to', 'box', ok=False).stdout
+        self.assertIn('Note: Pi continues a full copy of the conversation there', out); self.assertNotIn('transcript', out)
+        self.ds('move', 'api', '--to', 'box', '--yes')
+        v = self.rec('box'); new = v['conversation_id']; self.assertNotEqual(new, cid)
+        self.assertEqual((v['agent'], v['cwd'], self.live('box'), self.live('local'), self.rec('local')), ('pi', str(self.rhome / 'dev/my project'), {'api'}, set(), None))
+        copy, = pi_files(self.rhome, new); self.assertEqual(self.wait_log('pi', 3)[-1], ['--session', str(copy)])
+        head, *rest = copy.read_text().splitlines()
+        self.assertEqual((json.loads(head)['id'], json.loads(head)['cwd']), (new, v['cwd'])); self.assertEqual(rest, before.decode().splitlines()[1:])
+        with copy.open('a') as f: f.write(json.dumps(dict(pi_msg('user', 'And OTTER.'), id='late', parentId='e4')) + '\n')
+        self.ds('move', 'api', '--to', 'local', '--yes')
+        v = self.rec('local'); back, = pi_files(self.home, v['conversation_id'])
+        self.assertEqual(len({cid, new, v['conversation_id']}), 3); self.assertIn('And OTTER.', back.read_text()); self.assertIn('PELICAN.', back.read_text())
+        self.assertEqual(json.loads(back.read_text().splitlines()[0])['cwd'], str(self.dev / 'my project'))
+        self.assertEqual(first.read_bytes(), before)                        # the older one is still there as it was
+        self.ds('stop', 'api', '--yes'); count = len(self.log('pi')); self.ds('api', '--detach')
+        self.assertEqual(self.wait_log('pi', count + 1)[-1], ['--session', str(back)])
+
+    def test_never_saved_conversation_starts_fresh_there(self):
+        self.begin(save=False)
+        self.assertIn('no saved conversation was found, so Pi starts a new one', self.ds('move', 'api', '--to', 'box', '--yes').stdout)
+        self.assertEqual(self.wait_log('pi', 2)[-1], ['--name', 'api', '--session-id', self.rec('box')['conversation_id']])
+
+    def test_waits_for_the_last_lines(self):
+        # pi hides its arguments, so that it has ended shows only in its process.
+        self.begin(); self.ds('stop', 'api', '--yes'); self.ds('api', '--detach')
+        wait_for(lambda: len((self.logs / 'pi-ready').read_text().split()) >= 2, what='pi')
+        (self.logs / 'pi-last-words').touch()
+        self.ds('move', 'api', '--to', 'box', '--yes')
+        self.assertIn('Last words.', pi_files(self.rhome, self.rec('box')['conversation_id'])[0].read_text())
+
+    def test_goes_back_when_pi_does_not_work_there(self):
+        cid = self.begin(); (self.rhome / 'pi-broken').touch()
+        r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False)
+        self.assertIn('pi could not copy the conversation: pi is broken', r.stderr); self.assert_not_moved(cid, r)
+        self.assertEqual(list((self.rhome / '.pi').glob('**/*.jsonl')), [])
+
+    def test_copy_is_taken_back_when_pi_stops_after_it(self):
+        cid = self.begin(); stub = self.tmp / 'stubs/pi'
+        stub.write_text(stub.read_text().replace("signal.signal(signal.SIGHUP, close)", "os.environ['HOME'].endswith('rhome') and sys.exit(1)\nsignal.signal(signal.SIGHUP, close)"))
+        r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False)
+        self.assertIn('Pi stopped right after it was started', r.stderr); self.assert_not_moved(cid, r)
+        self.assertEqual(list((self.rhome / '.pi').glob('**/*.jsonl')), []); self.assertTrue(pi_files(self.home, cid))
+
+
 class InstallUpgrade(Env):
     def test_setup_installs_restore_hook_and_is_idempotent(self):
         _, work = self.checkout()
@@ -2023,6 +2365,23 @@ class InstallUpgrade(Env):
         out = self.sh('bash', str(work / 'setup.sh'))
         self.assertIn('Skipped /ds', out)
         self.assertEqual((skills / 'ds/SKILL.md').read_text(), '---\nname: ds\n---\nmine\n')
+
+    def test_setup_installs_pi_prompt_templates(self):
+        _, work = self.checkout()
+        prompts = self.home / '.pi/agent/prompts'
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
+        self.assertFalse((self.home / '.pi').exists())                  # no pi: nothing for it
+        prompts.parent.mkdir(parents=True)                              # installed later: the next upgrade adds them
+        for _ in range(2): self.sh('bash', str(work / 'setup.sh'))
+        src = (work / 'skills/dev-session/SKILL.md').read_text()
+        self.assertEqual((prompts / 'dev-session.md').read_text(), src)
+        self.assertEqual((prompts / 'ds.md').read_text(), src.replace('name: dev-session\n', 'name: ds\n', 1))
+        self.assertEqual(sorted(p.name for p in prompts.iterdir()), ['dev-session.md', 'ds.md'])
+        # pi fills in the arguments here, and nothing else that looks like a placeholder is in the text
+        self.assertEqual(re.findall(r'\$(?:\{(?:\d|@|ARG)[^}]*\}|ARGUMENTS|@|\d+)', src), ['$ARGUMENTS'])
+        (prompts / 'ds.md').write_text('mine\n')                        # someone else's /ds is left alone
+        self.assertIn('Skipped /ds: %s' % (prompts / 'ds.md'), self.sh('bash', str(work / 'setup.sh')))
+        self.assertEqual((prompts / 'ds.md').read_text(), 'mine\n')
 
     def test_setup_rejects_options(self):
         _, work = self.checkout()
@@ -2102,8 +2461,11 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         return r
 
     def first_install(self, *args):
+        return self.setup_sh(self.checkout_once(), '--yes', *args).stdout
+
+    def checkout_once(self):
         if not hasattr(self, 'work'): _, self.work = self.checkout()
-        return self.setup_sh(self.work, '--yes', *args).stdout
+        return self.work
 
     def uninstall(self, *args):
         return self.ds('uninstall', '--yes', *args, exe=self.exe).stdout
@@ -2276,6 +2638,40 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.assertNotIn('is kept', self.setup_sh(self.work).stdout)
         self.assertIn('put back your own ~/.local/bin/tmux-find', self.uninstall())
         self.assert_same(self.files(), files)
+
+    def test_with_pi(self):
+        # An agent folder with a template of the user's own, and a running Pi session, which uninstall leaves alone.
+        prompts = self.home / '.pi/agent/prompts'; prompts.mkdir(parents=True); (prompts / 'review.md').write_text('mine\n')
+        self.conf.write_text(self.CONF); self.start_server(); files, server = self.files(), self.server()
+        self.assertIn('add the same commands to %s, for Pi' % prompts, self.setup_sh(self.checkout_once(), ok=False).stdout)
+        self.first_install()
+        self.assertEqual({p.name for p in prompts.iterdir()}, {'review.md', 'dev-session.md', 'ds.md'})
+        self.ds('p', '--pi', '--folder', str(self.dev), '--detach', exe=self.exe); self.wait_log('pi', 1)
+        pane = ('list-panes', '-t', 'p:', '-F', '#{pane_pid} #{pane_dead}'); pid = self.tmux(*pane).stdout
+        out = self.uninstall(); self.assertIn('~/.pi/agent/prompts/ds.md', out); self.assertIn('~/.pi/agent/prompts/dev-session.md', out)
+        self.assertEqual(self.tmux(*pane).stdout, pid); os.kill(int(pid.split()[0]), 0)       # the agent itself, still running
+        self.tmux('kill-session', '-t', '=p')
+        self.assert_same(self.server(), server)
+        self.assert_same({k: v for k, v in self.files().items() if not k.startswith('.local')}, files)
+
+    def test_pi_installed_moved_and_removed_after_the_install(self):
+        agent, moved = self.home / '.pi/agent', self.tmp / 'other pi'                         # moved: outside the home folder
+        self.assertNotIn('for Pi', self.setup_sh(self.checkout_once(), ok=False).stdout)
+        self.first_install(); self.assertFalse((self.home / '.pi').exists())
+        agent.mkdir(parents=True)
+        self.ds('upgrade', exe=self.exe)                                                     # pi came later
+        self.assertEqual({p.name for p in (agent / 'prompts').iterdir()}, {'dev-session.md', 'ds.md'})
+        moved.mkdir(); self.env['PI_CODING_AGENT_DIR'] = str(moved); self.ds('upgrade', exe=self.exe)
+        theirs = moved / 'prompts/ds.md'; theirs.write_text(theirs.read_text() + 'my note\n')
+        out = self.setup_sh(self.work).stdout; self.assertIn('%s was changed since it was installed' % theirs, out)
+        theirs.write_text('mine\n'); self.assertIn('Skipped /ds: %s' % theirs, self.setup_sh(self.work).stdout)
+        del self.env['PI_CODING_AGENT_DIR']
+        out = self.uninstall()                                                              # finds both places
+        self.assertIn("%s, which is not dev-session's" % theirs, out)
+        self.assertEqual([p.name for p in (moved / 'prompts').iterdir()], ['ds.md']); self.assertEqual(theirs.read_text(), 'mine\n')
+        self.assertEqual(list(agent.iterdir()), [])                                         # prompts/ was made by setup
+        self.setup_sh(self.work, '--yes'); shutil.rmtree(self.home / '.pi')
+        self.assertNotIn('.pi', self.uninstall()); self.assertFalse((self.home / '.pi').exists()); self.assertFalse(self.exe.exists())
 
     def test_file_the_user_put_there_since_stays(self):
         self.first_install()

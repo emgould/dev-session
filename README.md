@@ -9,7 +9,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17567/badge)](https://www.bestpractices.dev/projects/17567)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-blue.svg)
 
-`dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
+`dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent, a Pi agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
 
 ```bash
 dev-session api --claude                      # Claude working in ~/dev/api
@@ -67,7 +67,7 @@ The agent installs everything, asks which other machines to add, and only hands 
 | **Python 3.8+** | Runs `dev-session` | Installed by `setup.sh` if missing |
 | **Git** | Fetches and updates this repo; creates worktrees for `--wt` | Usually preinstalled |
 | **OpenSSH** | Reaches your other machines | Preinstalled on macOS and Linux |
-| **Claude Code** and/or **Grok** *(optional)* | The agents you run | Install and sign in yourself, on each machine where you want them |
+| **Claude Code**, **Grok** and/or **[Pi](https://github.com/earendil-works/pi)** *(optional)* | The agents you run | Install and sign in yourself, on each machine where you want them |
 | **Homebrew** *(macOS, only if tmux is missing)* | Installs tmux | [brew.sh](https://brew.sh) |
 
 Supported: macOS, and Linux with systemd. Other Linux distributions work if you install tmux and Python yourself.
@@ -97,7 +97,7 @@ It lists what it will do and asks first. Then your tmux setup is as it was befor
 
 - Its lines are removed from `~/.tmux.conf`. Everything else in the file stays, also what you changed since.
 - The running tmux gets its own keys and settings back and loads your config again. Every session and agent keeps running, as ordinary tmux sessions.
-- The commands, the login hook and `/ds` are removed. A file of yours that setup replaced, such as your own `~/.local/bin/tmux-find`, is put back.
+- The commands, the login hook and `/ds` (in Claude Code, Grok and Pi) are removed. A file of yours that setup replaced, such as your own `~/.local/bin/tmux-find`, is put back.
 
 Your projects, worktrees and conversations are never touched. Session records, your machines and `local.tmux.conf` are kept, so installing again picks them up; `--purge` removes them too. The repository and programs such as tmux stay.
 
@@ -109,7 +109,7 @@ To remove it from another machine, run `dev-session uninstall --machine NAME` fi
 | --- | --- |
 | `dev-session` | Pick a session and attach |
 | `dev-session NAME` | Start a shell session, attach to it, or bring it back |
-| `dev-session NAME --claude` / `--grok` | The same, running Claude Code or Grok |
+| `dev-session NAME --claude` / `--grok` / `--pi` | The same, running Claude Code, Grok or Pi |
 | `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path. Without it, DIR is NAME. The folder is made if it doesn't exist |
 | `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
 | `dev-session NAME --wt` | New session NAME in a Git worktree (branch NAME) of the project you are in. Add `--folder DIR` for another project |
@@ -259,7 +259,7 @@ Add the Cmd+Shift+V key from [iTerm2 setup](#iterm2-setup) (any other free key w
 
 In Claude Code on this Mac, Ctrl+V pastes an image without any setup.
 
-### From inside Claude Code or Grok
+### From inside Claude Code, Grok or Pi
 
 Ctrl+B `j` is the quickest way to switch, and works from any session. You can also ask the agent.
 
@@ -267,16 +267,16 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 
 - **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db` or `db --terminal`.
 - **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in. From a session in a subfolder with its own name, such as `web` in `~/dev/shop/web`, the new one goes beside it: `~/dev/shop/api`. From a session in a Git worktree's own folder, it still goes in `~/dev/api`.
-- **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok` and `--folder DIR` work too.
+- **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok`, `--pi` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
 - **`/ds rename api shop`** renames a session on this machine. Its agent keeps running.
-- **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
+- **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`, or `pi`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
 - **`/ds move api --to homeserver`** continues another session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 
-The agent starts or opens the session on the machine it runs on and switches your terminal to it. Outside tmux it can't switch, so it tells you to run `dev-session NAME`. `setup.sh` installs both commands in `~/.claude/skills/`, which Grok reads too; a skill of the same name that you made yourself is left alone.
+The agent starts or opens the session on the machine it runs on and switches your terminal to it. Outside tmux it can't switch, so it tells you to run `dev-session NAME`. `setup.sh` installs both commands in `~/.claude/skills/`, which Grok reads too, and for Pi as prompt templates in `~/.pi/agent/prompts/` if Pi is installed (if you install it later, run `dev-session upgrade`; in a Pi that is open, `/reload`). One of the same name that you made yourself is left alone.
 
 ## After a reboot
 
@@ -285,7 +285,7 @@ When you log in, every session you hadn't closed is back in the footer, in its f
 - **Shells** are ready to use.
 - **Agents** wait for you. Their tab says `Claude was stopped by a reboot. To start it again run: dev-session NAME`. Run that and the agent continues its previous conversation in the same tab.
 
-This works because `dev-session` gives Claude and Grok a conversation ID when it first starts them. Only the session, its folder and its conversation come back, not scrollback or other running commands.
+This works because `dev-session` gives Claude, Grok and Pi a conversation ID when it first starts them. Only the session, its folder and its conversation come back, not scrollback or other running commands.
 
 ## Multiple machines
 
@@ -339,7 +339,7 @@ Run it from the machine you added the others on. It works in any direction, also
 - **The old folder stays.** You can move the session back to it if you didn't change it in the meantime. What was in it is then kept in Git as `refs/dev-session/before-move/NAME`.
 - **The folder** is the same one inside that machine's project folder. Add `--folder DIR` for another.
 
-**The conversation:** Claude's own conversation is copied, so Claude continues it as it was. Grok gets a transcript instead, not its internal state: it continues in a new Grok conversation there, which starts by reading what was said and done so far (as with [switch-agent](#everyday-use)). Grok's own files are only read.
+**The conversation:** Claude's own conversation is copied, so Claude continues it as it was. Grok gets a transcript instead, not its internal state: it continues in a new Grok conversation there, which starts by reading what was said and done so far (as with [switch-agent](#everyday-use)). Grok's own files are only read. Pi's conversation is copied in full too, but Pi ties a conversation to its folder: there it continues a copy made by Pi itself (`pi --fork`), with a new ID. Each move adds one, so after moving back, Pi's own `/resume` also lists the older one.
 
 **If a step fails,** what was done on the other machine is taken back and the session is started again where it was. Its files, branch and conversation are only read, never changed. If the connection is lost and `move` can't find out whether the session was started on the other machine, it doesn't start a second one; it tells you how to check and continue.
 
@@ -388,6 +388,7 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `~/.local/bin/tmux-find` | Ctrl+B `f` and `F`. Your folders for `F` go in `.tmux.find.conf` or `~/.local/bin/tmux.find.conf`, which upgrades leave alone |
 | `~/.config/tmux-session-manager/keys.txt` | The Ctrl+B `?` cheat sheet |
 | `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |
+| `~/.pi/agent/prompts/dev-session.md`, `~/.pi/agent/prompts/ds.md` | The same for Pi, if it is installed |
 
 ## Troubleshooting
 
@@ -397,9 +398,10 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `dev-session: command not found` | Add `~/.local/bin` to your PATH |
 | A machine shows `unreachable` | Check `ssh HOST` works, then run `machine add` again. If it only works at home, see [Tailscale](#reach-your-machines-from-anywhere-with-tailscale) |
 | `Executable not found: claude` | Install Claude Code on that machine and sign in |
+| `unrecognized arguments: --pi` from another machine | Its `dev-session` is older: `dev-session upgrade --machine all` |
 | An old Grok session won't come back | `dev-session set-id NAME --id ID`, using the ID or title Grok shows |
 
-Rarely needed: `dev-session adopt NAME [--claude|--grok]` registers a tmux session started outside `dev-session`, and `--detach` starts a session without attaching (for scripts).
+Rarely needed: `dev-session adopt NAME [--claude|--grok|--pi]` registers a tmux session started outside `dev-session`, and `--detach` starts a session without attaching (for scripts).
 
 ## Development
 
@@ -420,7 +422,7 @@ python3 -m unittest discover -s tests -v
 
 The tests run against a throwaway home folder and tmux socket, never your real sessions. Agents, `ssh` and the init system are replaced by stubs.
 
-To support another coding agent, add a class for it beside `Claude` and `Grok` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds`, `switch-agent` and `move` come from that list. `move` hands it a transcript, as `switch-agent` does, unless its class copies its own conversation files the way `Claude` does (`copies_files`).
+To support another coding agent, add a class for it beside `Claude`, `Grok` and `Pi` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds`, `switch-agent` and `move` come from that list. `move` hands it a transcript, as `switch-agent` does, unless its class copies its own conversation files the way `Claude` and `Pi` do (`copies_files`). [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent-codex-gemini-) has the steps.
 
 Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

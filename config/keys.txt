@@ -16,8 +16,8 @@ DEV-SESSION KEYS
   Ctrl+B -              Split top and bottom, same folder
   Ctrl+B W              Size this window for the terminal used last, not the largest
   Ctrl+B t              Scratch terminal in a popup; press again to hide it
-  Ctrl+B f              Find a file in this folder and open it (needs fd and fzf)
-  Ctrl+B F              Find in the folders listed in .tmux.find.conf (needs fd and fzf)
+  Ctrl+B f              Find a file in this project and open it (needs fd and fzf)
+  Ctrl+B F              Find in the folders listed in .tmux.find.conf, or else ~ (needs fd and fzf)
   Ctrl+B y              Files in a popup (needs yazi)
   Ctrl+B b              Files beside this pane; press again to close (needs yazi)
   Ctrl+B v              Open a file in Vim (needs vim)

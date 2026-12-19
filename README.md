@@ -159,7 +159,7 @@ Press **Ctrl+B**, release it, then press:
 | `W` | Size this window for the terminal you used last, instead of the largest |
 | `d` | Detach. Everything keeps running |
 | `t` | Scratch terminal in a popup. Press again to hide it; it keeps running |
-| `f` / `F` | [Find a file](#find-files) in this folder / in the folders you listed, and open it ([fd and fzf](#optional-tools)) |
+| `f` / `F` | [Find a file](#find-files) in this project / in your home folder or the folders you list, and open it ([fd and fzf](#optional-tools)) |
 | `y` | Files in a popup ([yazi](#optional-tools)) |
 | `b` | Files beside the current pane ([yazi](#optional-tools)). Press again to close them |
 | `v` | Type a file name and open it in Vim ([vim](#optional-tools)) |
@@ -192,7 +192,7 @@ Option+B (Alt+B on Linux) works too. On a Mac, first set your terminal's Option 
 
 ### Find files
 
-Ctrl+B `f` finds files and folders by name in the current pane's folder. Type part of the name; the right side shows the file. Keys in the list:
+Ctrl+B `f` finds files and folders by name in the Git project the current pane is in, or else in the pane's folder. Type part of the name; the right side shows the file. Keys in the list:
 
 | Key | Action |
 | --- | --- |
@@ -202,7 +202,7 @@ Ctrl+B `f` finds files and folders by name in the current pane's folder. Type pa
 | Ctrl+F | Back to normal search |
 | Esc | Close |
 
-Ctrl+B `F` searches the folders you list in `.tmux.find.conf`, in the folder the session started in. Without that file it uses `~/.local/bin/tmux.find.conf`. One folder a line:
+Ctrl+B `F` searches your home folder (without `~/Library` on a Mac). To search other folders instead, list them in `.tmux.find.conf` in the folder the session started in, or in `~/.local/bin/tmux.find.conf` for every session. One folder a line:
 
 ```
 # folders to search

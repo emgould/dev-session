@@ -57,7 +57,7 @@ Everything about an agent is in one class in `bin/dev-session`, beside `Claude`,
    - `copies_files` with its methods, only if a copy of the agent's saved conversation can be continued on another machine. Without it, `move` hands over a transcript.
 2. Add it to `AGENTS`. Its `--NAME` option, `doctor`, `--inherit`, `adopt`, `switch-agent` and `move` come from there. Add an example to `EXAMPLES`.
 3. If its installer uses a folder that SSH commands don't have on `PATH`, add that beside `~/.local/bin` at the top of the file.
-4. `/ds`: name it in `skills/dev-session/SKILL.md`, and if it doesn't read `~/.claude/skills`, have `setup.sh` install the skill where it does.
+4. `/ds`: name it in `skills/dev-session/SKILL.md`, and if it doesn't read `~/.claude/skills`, add the place where it does to `all_files`, which setup and uninstall both use.
 5. Add a stub to the tests' `STUBS` that takes the options you use as the real one does, and tests for start, resume after a stop and a reboot, a conversation that was never saved, `switch-agent` both ways, and `move`.
 6. Name it in the README, AGENTS.md and the usage text.
 

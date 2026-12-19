@@ -2344,9 +2344,19 @@ class Finder(Env):
         subprocess.run(['sh', '-c', reload], cwd=self.dir, env={**self.env, 'PATH': str(self.bin) + ':/usr/bin:/bin', 'STUB_LOG': str(self.logs)}, check=True, capture_output=True)
         self.assertEqual(self.args('fd'), fd)                        # Ctrl+F lists the same again
 
-    def test_no_list_of_folders_says_so(self):
-        r = self.find('--global')
-        self.assertIn('No .tmux.find.conf in', r.stdout); self.assertNotEqual(r.returncode, 0)
+    def test_folders_searched_without_a_list(self):
+        def searched(*a, **kw):
+            r = self.find(*a, **kw); self.assertEqual((r.returncode, r.stdout), (0, ''), r.stderr)
+            return os.path.realpath(self.args('fd')[-1])
+        home = os.path.realpath(self.home)
+        self.assertEqual(searched('--global'), home)
+        sub = self.dir / 'src/deep'; sub.mkdir(parents=True)
+        self.assertEqual(searched(cwd=sub), os.path.realpath(sub))    # not in a Git project
+        subprocess.run(['git', 'init', '-q', str(self.dir)], check=True, env=self.env)
+        self.assertEqual(searched(cwd=sub), os.path.realpath(self.dir))
+        (self.dir / '.tmux.find.conf').write_text('!build\n')         # excludes, but no folders
+        self.assertEqual(searched('--global'), home); self.assertIn('build', self.args('fd'))
+        self.assertEqual(searched(cwd=sub), os.path.realpath(self.dir)); self.assertIn('build', self.args('fd'))
 
     def test_regex_search_turns_fzf_matching_off(self):
         self.find()

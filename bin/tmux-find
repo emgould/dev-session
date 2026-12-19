@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Ctrl+B f and F in tmux: find a file or folder by name, look at it and open it.
-#   tmux-find [FOLDER|FILE]   search FOLDER (default: the current one)
-#   tmux-find --global        search the folders listed in ./.tmux.find.conf, or else in tmux.find.conf beside this script
+#   tmux-find [FOLDER|FILE]   search FOLDER (default: the Git project you are in, or else the current folder)
+#   tmux-find --global        search the folders listed in ./.tmux.find.conf, or else in tmux.find.conf beside this script,
+#                             or else your home folder
 # A .tmux.find.conf has one folder a line; !NAME leaves NAME out, # starts a comment.
 set -euo pipefail
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
@@ -62,17 +63,13 @@ if [ "${1:-}" = "--global" ]; then
     load_conf "$BASE_DIR/.tmux.find.conf" "$BASE_DIR"
   elif [ -f "$GLOBAL_CONF" ]; then
     load_conf "$GLOBAL_CONF" "$HOME"
-  else
-    echo "No .tmux.find.conf in $BASE_DIR or $GLOBAL_CONF"
-    read -n 1 -s -r -p "Press any key to close..."
-    exit 1
   fi
 
   if [ "${#SEARCH_DIRS[@]}" -eq 0 ]; then
-    SEARCH_DIRS=("$BASE_DIR")
+    SEARCH_DIRS=("$HOME")
   fi
 else
-  RAW="${1:-$BASE_DIR}"
+  RAW="${1:-$(git rev-parse --show-toplevel 2>/dev/null || echo "$BASE_DIR")}"
   TARGET="${RAW/#\~/$HOME}"
   if [ -d "$TARGET" ]; then
     LOCAL_CONF="$TARGET/.tmux.find.conf"

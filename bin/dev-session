@@ -521,6 +521,11 @@ def program(n, v):
         return AGENTS[agent].resume(cid)
     return AGENTS[agent].start(n, cid)
 
+def in_pane(argv):
+    """argv for tmux, which gives it to a shell. With exec the pane's process is the program itself, not a
+    shell that can end before it: switch-agent and move wait for that process."""
+    return 'exec ' + shlex.join(argv)
+
 def check_executable(argv):
     if not shutil.which(argv[0]):
         raise SystemExit('Executable not found: %s (install it, then run dev-session doctor)' % argv[0])
@@ -638,7 +643,7 @@ def open_session(n, a, fresh=None, prompt=None):
         if v and waiting(n):
             # Restored after a reboot with a placeholder shell: start the agent now.
             argv = agent_argv(n, v); check_executable(argv)
-            run('tmux', 'respawn-pane', '-k', '-t', '=' + n + ':', '-c', v['cwd'], shlex.join(argv))
+            run('tmux', 'respawn-pane', '-k', '-t', '=' + n + ':', '-c', v['cwd'], in_pane(argv))
             run('tmux', 'set-option', '-t', '=' + n + ':', '-u', WAITING)
             v['enabled'] = True; save(n, v)
         return
@@ -647,7 +652,7 @@ def open_session(n, a, fresh=None, prompt=None):
     argv = agent_argv(n, v); check_executable(argv)
     if prompt and v['agent'] in AGENTS: argv = AGENTS[v['agent']].with_prompt(argv, prompt)
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
-    run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, shlex.join(argv))
+    run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, in_pane(argv))
     v['enabled'] = True; save(n, v)
     arrange_tabs(new=n)
 
@@ -877,7 +882,7 @@ def handover(n, target):
     def put_back(why):
         """Bring back what ran before, and stop with why."""
         if live:
-            tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd, shlex.join(agent_argv(n, v)))
+            tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd, in_pane(agent_argv(n, v)))
             tmux_ok('set-option', '-p', '-t', t, '-u', 'remain-on-exit')
             raise SystemExit('Not switched: %s %s runs %s again, continuing its conversation.' % (why, n, AGENTS[source].label))
         tmux_ok('kill-session', '-t', '=' + n); arrange_tabs()
@@ -911,7 +916,7 @@ def handover(n, target):
               'the files you need: they are current. Reply with a short summary of where things stand, and wait for '
               'my next instruction.' % (HANDOFF, n, AGENTS[source].label, path))
     argv = AGENTS[target].with_prompt(agent_argv(n, w), prompt)
-    tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd if os.path.isdir(cwd) else str(H), shlex.join(argv))
+    tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd if os.path.isdir(cwd) else str(H), in_pane(argv))
     started = time.monotonic() + HANDOFF_START
     while time.monotonic() < started:
         if pane_dead(n): put_back('%s stopped as soon as it started.' % AGENTS[target].label)

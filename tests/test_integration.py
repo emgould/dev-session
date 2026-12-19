@@ -1557,14 +1557,13 @@ class SwitchAgent(Env):
         self.assertIn('(Nothing was said yet.)', self.handoff(argv))
         self.assertIn('Switching work from Claude Code to Grok.', out.read_text())
         self.assertEqual(self.sessions(), {'work'})
-        # Grok, not the placeholder, runs in the pane. Not by its process name: on Linux the pane's
-        # foreground process is the sh that tmux runs the command with.
+        # Grok, not the placeholder, runs in the pane. Not by its process name: the stub is a shell script.
         seen = []
         def grok_runs():
             seen[:] = [self.tmux('display-message', '-p', '-t', '=work:',
                                  '#{pane_dead}|#{pane_current_command}|#{pane_start_command}').stdout.strip()]
             dead, _, start = seen[0].split('|', 2)
-            return dead == '0' and start.strip('"').startswith('grok ') and 'switch-agent:' in start
+            return dead == '0' and re.match(r'"?exec \S*/grok ', start) and 'switch-agent:' in start
         try: wait_for(grok_runs, what='grok running')
         except AssertionError: self.fail('pane: %s; grok calls: %s' % (seen, self.calls('grok')))
 
@@ -2258,6 +2257,13 @@ class PiSwitch(SwitchAgent):
         pid = self.record('work')['conversation_id']; wait_for(lambda: pi_files(self.home, pid), what='the first message saved')
         self.add(self.pi_file(), pi_msg('assistant', 'Saw KITE, and a WREN.'))
         argv = self.switched('grok', 2); self.assertEqual(argv[:2], ['--resume', gid]); self.assertIn('a WREN.', self.handoff(argv))
+
+    def test_waits_for_the_last_lines(self):
+        self.ds('work', '--pi', '--detach'); cid = self.record('work')['conversation_id']
+        wait_for(lambda: (self.logs / 'pi-ready').exists(), what='pi')
+        pi_write(self.home, self.dev / 'work', cid, pi_msg('user', 'Remember KITE.')); self.ds('stop', 'work', '--yes'); self.ds('work', '--detach')
+        wait_for(lambda: len((self.logs / 'pi-ready').read_text().split()) >= 2, what='pi again'); (self.logs / 'pi-last-words').touch()
+        self.assertIn('Last words.', self.handoff(self.switched('claude', 1)))
 
     def test_pi_that_does_not_start_puts_the_old_one_back(self):
         cid = self.start_claude(); self.claude_said(cid, ('user', 'x')); before = self.record('work'); (self.logs / 'pi-fails').touch()

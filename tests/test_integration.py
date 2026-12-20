@@ -2488,9 +2488,23 @@ class Codex(Env):
     def test_id_is_found_after_a_late_sign_in_and_a_rename(self):
         (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
         r = self.ds('switch-agent', 'claude', 'c', ok=False); self.assertIn('Codex has not started a conversation in c yet', r.stderr)
-        self.ds('rename', 'c', 'd'); self.assertEqual(len(self.watchers()), 1); self.assertIsNone(self.record('d')['conversation_id'])
+        self.ds('rename', 'c', 'd'); self.assertEqual(len(self.watchers()), 1)
+        self.assertIsNone(self.record('d')['conversation_id'])
         (self.logs / 'codex-login').unlink(); self.assertEqual([self.cid('d')], self.ready())
         wait_for(lambda: not self.watchers(), what='the end of the search')
+
+    def test_search_goes_on_while_the_session_is_renamed(self):
+        # The search itself, without its pauses and without tmux, while the record changes its name all the time.
+        load = ('import importlib.machinery as m, importlib.util as u, sys; l = m.SourceFileLoader("ds", sys.argv[1]);'
+                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s);')
+        search = 's.exists = lambda n: s.record(n).exists(); s.find_id = lambda n: None; s.time.sleep = lambda x: None; print(flush=True); s.keep_looking(1.5)'
+        rename = ('names = ["c", "d"]\nfor _ in range(500):\n    with s.Lock(): s.record(names[0]).replace(s.record(names[1]))\n    names.reverse()')
+        self.data.mkdir(parents=True); (self.data / '.lock').touch()
+        (self.data / 'c.json').write_text(json.dumps(dict(agent='codex', agent_started=1.5, conversation_id=None)))
+        with subprocess.Popen([sys.executable, '-B', '-c', load + search, str(BIN)], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            p.stdout.readline()                                                                 # it has begun
+            subprocess.run([sys.executable, '-B', '-c', load + '\n' + rename, str(BIN)], env=self.env, check=True)
+            running = p.poll() is None; p.kill(); self.assertTrue(running, p.stderr.read())
 
     def test_search_ends_with_the_session(self):
         (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)

@@ -684,13 +684,12 @@ def watch_id(v):
 def keep_looking(started):
     began = time.monotonic()
     while True:
-        n = next((k for k, v in records().items() if v.get('agent_started') == started and not v.get('conversation_id')), None)
-        if not n or not exists(n):
-            if not (D / '.lock').exists(): return           # dev-session's records were removed: don't make the folder again
-            with Lock(): pass                               # unless it is just being renamed
+        if not (D / '.lock').exists(): return               # dev-session's records were removed: don't make the folder again
+        with Lock():                                        # not while it is being renamed
             n = next((k for k, v in records().items() if v.get('agent_started') == started and not v.get('conversation_id')), None)
             if not n or not exists(n): return
-        find_id(n)
+        try: find_id(n)
+        except FileNotFoundError: pass                      # renamed or removed since
         time.sleep(0.3 if time.monotonic() - began < 60 else 3)
 
 def in_pane(argv):

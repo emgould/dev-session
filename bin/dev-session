@@ -686,6 +686,7 @@ def keep_looking(started):
     while True:
         n = next((k for k, v in records().items() if v.get('agent_started') == started and not v.get('conversation_id')), None)
         if not n or not exists(n):
+            if not (D / '.lock').exists(): return           # dev-session's records were removed: don't make the folder again
             with Lock(): pass                               # unless it is just being renamed
             n = next((k for k, v in records().items() if v.get('agent_started') == started and not v.get('conversation_id')), None)
             if not n or not exists(n): return

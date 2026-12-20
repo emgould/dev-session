@@ -2499,6 +2499,14 @@ class Codex(Env):
         r = self.ds('c', '--detach'); self.assertIn('No Codex conversation is recorded for c, so it starts a new one', r.stderr)
         self.assertEqual(self.ready()[-1], self.cid())
 
+    def test_search_leaves_nothing_behind(self):
+        (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
+        search, = wait_for(self.watchers, what='the search')
+        def running(): return search in subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True).stdout.splitlines()
+        self.assertTrue(running())
+        shutil.rmtree(self.data); self.kill_server(); wait_for(lambda: not running(), what='the end of the search')
+        self.assertFalse(self.data.exists())                                                    # as after uninstall --purge
+
     def test_started_by_npm_and_with_other_locks_open(self):
         old = '01900000-0000-7000-8000-000000000001'                                            # made long before: never its own
         (self.logs / 'codex-below').touch(); (self.logs / 'codex-opens').write_text(old)

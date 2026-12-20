@@ -113,10 +113,10 @@ if os.path.exists(runs): os.rename(runs, logs + '/pi-ran'); subprocess.run(['sh'
 while True: signal.pause()
 '''
 # Like the real agy for what dev-session uses: the options, agy acp, which makes an empty conversation with an ID agy chooses,
-# the database it keeps of one, and the log it writes of what was said. Asked for a conversation it doesn't have, it only warns.
+# the database it keeps of one, the lock it holds on the one it has open, and the log it writes of what was said. Asked for a conversation it doesn't have, it only warns.
 # In the logs folder: agy-signed-out, agy-acp-hangs-up, agy-fails, agy-last-words (it writes a last line when it is closed).
 AGY = '#!' + sys.executable + r'''
-import json, os, signal, sqlite3, sys, time, uuid
+import fcntl, json, os, signal, sqlite3, sys, time, uuid
 args, logs, home = sys.argv[1:], os.environ['STUB_LOG'], os.environ['HOME'] + '/.gemini/antigravity-cli'
 def there(name): return os.path.exists(logs + '/' + name)
 def db(cid): return '%s/conversations/%s.db' % (home, cid)
@@ -147,6 +147,9 @@ while args:
     elif a.startswith('--prompt-interactive='): said = a.split('=', 1)[1]
     else: sys.exit('unknown flag ' + a)
 if not cid or not os.path.exists(db(cid)): print('warning: conversation "%s" not found' % cid); cid = str(uuid.uuid4()); make(cid)
+os.makedirs(home + '/presence', exist_ok=True); lock = open('%s/presence/%s.lock' % (home, cid), 'w')
+try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError: open(logs + '/agy-already-open', 'w').close()
 def save(**kw):
     d = '%s/brain/%s/.system_generated/logs' % (home, cid); os.makedirs(d, exist_ok=True)
     with open(d + '/transcript_full.jsonl', 'a+') as f:
@@ -2438,6 +2441,11 @@ class Agy(Env):
         self.assertEqual(self.restart(), continued(cid))
         self.assertEqual((f.read_bytes(), self.record('a')['conversation_id'], len(self.made())), (before, cid, 1))
 
+    def test_opened_again_while_the_old_one_is_closing(self):
+        self.ds('a', '--agy', '--detach'); wait_for((self.logs / 'agy-ready').exists, what='agy'); (self.logs / 'agy-last-words').touch()
+        self.restart(); wait_for(lambda: len((self.logs / 'agy-ready').read_text().split()) == 2, what='agy again')
+        self.assertFalse((self.logs / 'agy-already-open').exists())
+
     def test_several_in_the_same_folder_at_once(self):
         names = ['a%d' % i for i in range(4)]
         ps = [subprocess.Popen([sys.executable, str(BIN), n, '--agy', '--folder', 'same', '--detach'], env=self.env, cwd=self.home,
@@ -2931,7 +2939,7 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.assertEqual(self.tmux(*pane).stdout, pid); os.kill(int(pid.split()[0]), 0)       # the agent itself, still running
         self.tmux('kill-session', '-t', '=x')
         self.assert_same(self.server(), server)
-        self.assert_same({k: v for k, v in self.files().items() if not k.startswith(('.local', '.gemini/antigravity-cli/conversations'))}, files)
+        self.assert_same({k: v for k, v in self.files().items() if not k.startswith(('.local', '.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/presence'))}, files)
 
     def test_pi_installed_moved_and_removed_after_the_install(self):
         agent, moved = self.home / '.pi/agent', self.tmp / 'other pi'                         # moved: outside the home folder

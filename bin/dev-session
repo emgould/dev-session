@@ -543,6 +543,9 @@ class Agy(Agent):
     def resume(self, cid):
         # agy would only warn, and go on in a new conversation that dev-session does not know.
         if not self.saved(cid): raise SystemExit('agy has no conversation %s. It needs the full ID, as agy shows it when it closes.' % cid)
+        # An agy that was just stopped needs a moment to close the conversation.
+        deadline = time.monotonic() + 3
+        while conversation_open(cid) and time.monotonic() < deadline: time.sleep(0.1)
         return ['agy', '--conversation', cid]
 
     def with_prompt(self, argv, prompt):

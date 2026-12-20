@@ -43,7 +43,7 @@ body:
       options:
         - This machine
         - Another machine (--machine, or found automatically)
-        - Inside Claude Code, Grok or Pi (/dev-session or /ds)
+        - Inside Claude Code, Grok, Pi or Codex (/dev-session or /ds)
         - After a reboot (restore)
     validations:
       required: true

@@ -1,0 +1,3 @@
+# dev-session: Codex runs this skill only when the user types it.
+policy:
+  allow_implicit_invocation: false

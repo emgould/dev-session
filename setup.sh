@@ -34,6 +34,8 @@ if [ -z "$yes" ] && [ ! -e "$cfg/source" ] && [ ! -e "$cfg/tmux.conf" ]; then
  echo "  - add the commands /dev-session and /ds to ~/.claude/skills, for Claude Code and Grok"
  pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
  [ ! -d "$pi" ] || echo "  - add the same commands to $pi/prompts, for Pi"
+ codex="${CODEX_HOME:-$HOME/.codex}"
+ [ ! -d "$codex" ] || echo "  - add the same commands to $codex/skills, for Codex, where they are \$dev-session and \$ds"
  echo "  - keep its settings in ~/.config/tmux-session-manager"
  echo 'A file of yours that is in the way is kept. "dev-session uninstall" undoes all this and puts your files back.'
  if [ ! -t 0 ] || [ ! -t 1 ]; then

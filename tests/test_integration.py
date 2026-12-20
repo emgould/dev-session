@@ -2445,6 +2445,7 @@ class Agy(Env):
         self.ds('a', '--agy', '--detach'); wait_for((self.logs / 'agy-ready').exists, what='agy'); (self.logs / 'agy-last-words').touch()
         self.restart(); wait_for(lambda: len((self.logs / 'agy-ready').read_text().split()) == 2, what='agy again')
         self.assertFalse((self.logs / 'agy-already-open').exists())
+        (self.logs / 'agy-last-words').unlink()                                         # or it writes while the test is cleaned up
 
     def test_several_in_the_same_folder_at_once(self):
         names = ['a%d' % i for i in range(4)]

@@ -515,12 +515,12 @@ class Listing(Env):
         self.assertEqual(rows['three'], 'stopped'); self.assertEqual(set(rows), {'one', 'two', 'raw', 'three'})
         table = self.ds('list').stdout.splitlines()
         self.assertEqual(table[0].split(), ['MACHINE', 'NAME', 'AGENT', 'STATE', 'CWD'])
-        self.assertEqual(table[4].split()[1:4], ['three', '-', 'stopped']); self.assertIn('dev-session NAME', table[5])
+        self.assertEqual(table[4].split()[1:4], ['three', 'shell', 'stopped']); self.assertIn('dev-session NAME', table[5])
 
     def test_only_stopped_sessions(self):
         self.ds('one', '--detach'); self.ds('stop', 'one', '--yes')
         out = self.ds('list').stdout
-        self.assertRegex(out, r'local\s+one\s+-\s+stopped'); self.assertNotIn('No sessions', out)
+        self.assertRegex(out, r'local\s+one\s+shell\s+stopped'); self.assertNotIn('No sessions', out)
         self.ds('rm', 'one', '--yes'); self.assertIn('No sessions', self.ds('list').stdout)
 
     def test_stopped_name_reused_by_a_plain_tmux_session(self):
@@ -963,7 +963,7 @@ class Machines(Env):
         self.assertRegex(out, r'box\s+there\s')
         self.ds('stop', 'there', '--machine', 'box', '--yes', exe=exe)
         out = self.ds('list', exe=exe).stdout
-        self.assertRegex(out, r'box\s+there\s+-\s+stopped'); self.assertLess(out.index('there2'), out.index('stopped'))
+        self.assertRegex(out, r'box\s+there\s+shell\s+stopped'); self.assertLess(out.index('there2'), out.index('stopped'))
         # an older dev-session there doesn't know --stopped: its open sessions are still listed
         real = self.rhome / '.local/bin/dev-session'; old = real.with_name('ds-old'); real.rename(old)
         real.write_text('#!/bin/sh\nfor a; do [ "$a" = --stopped ] && { echo "unrecognized arguments: --stopped" >&2; exit 2; }; done\nexec "%s" "%s" "$@"\n' % (sys.executable, old))

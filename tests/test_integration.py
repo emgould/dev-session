@@ -112,11 +112,81 @@ runs = logs + '/pi-runs'
 if os.path.exists(runs): os.rename(runs, logs + '/pi-ran'); subprocess.run(['sh', logs + '/pi-ran'])
 while True: signal.pause()
 '''
+# Like the real codex for what dev-session uses: the options, the lock it holds on its conversation (made when it starts, with
+# an ID codex chooses), the file it saves with the first message, and the app server that reads one. In the logs folder:
+# codex-login: it waits for a sign-in as long as this exists. codex-below: the program on PATH only starts the real one, as
+# npm's does. codex-opens: locks (one ID per line) it opens too, the first time it looks for its own. codex-last-words: it
+# writes a last line when it is closed.
+CODEX = '#!' + sys.executable + r'''
+import fcntl, glob, json, os, random, signal, subprocess, sys, time
+args, logs = sys.argv[1:], os.environ['STUB_LOG']
+home = os.environ.get('CODEX_HOME') or os.environ['HOME'] + '/.codex'
+def there(name): return os.path.exists(logs + '/' + name)
+def find(cid): return next(iter(glob.glob(home + '/sessions/*/*/*/rollout-*-%s.jsonl*' % cid) + glob.glob(home + '/archived_sessions/rollout-*-%s.jsonl*' % cid)), None)
+if args == ['app-server']:
+    ready = 0
+    for line in sys.stdin:
+        d = json.loads(line); m, q = d['method'], d.get('params', {})
+        def answer(**kw): print(json.dumps(dict(id=d['id'], **kw)), flush=True)
+        if m == 'initialize': q['clientInfo']['version']; ready = 1; answer(result={}); print(json.dumps(dict(method='some/notification', params={})), flush=True)
+        elif m == 'initialized': ready += 1
+        elif ready != 2: answer(error=dict(message='Not initialized'))
+        elif m != 'thread/turns/list' or not find(q['threadId']) or there('codex-unreadable'): answer(error=dict(message='no'))
+        else:
+            assert (q['itemsView'], q['sortDirection']) == ('full', 'asc')
+            turns = [json.loads(x) for x in open(find(q['threadId']))][1:]; at = int(q.get('cursor') or 0)
+            answer(result=dict(data=turns[at:at + 2], nextCursor=str(at + 2) if at + 2 < len(turns) else None))
+    sys.exit(0)
+if there('codex-below') and not os.environ.get('CODEX_BELOW'):
+    p = subprocess.Popen([sys.executable, *sys.argv], env=dict(os.environ, CODEX_BELOW='1'))
+    signal.signal(signal.SIGHUP, lambda *_: p.send_signal(signal.SIGHUP)); sys.exit(p.wait())
+with open(logs + '/codex.log', 'a') as f: f.write(''.join(x + '\n' for x in [*args, '--END--']))
+if there('codex-fails') or os.path.exists(os.environ['HOME'] + '/codex-broken'): sys.exit('codex is broken')
+words, said, daemon = [], [], True
+while args:
+    a = args.pop(0)
+    if a == '--': said, args = args, []
+    elif a == '--no-daemon': daemon = False
+    elif a[0] == '-': sys.exit("error: unexpected argument '%s' found" % a)
+    else: words.append(a)
+if daemon: sys.exit('the test must not start a background server')
+cid = None
+if words[:1] == ['resume']:
+    cid, said = words[1], words[2:] + said
+    if not find(cid): sys.exit('No saved session found with ID ' + cid)
+else: said = words + said
+while there('codex-login'): time.sleep(0.05)
+def new_id():
+    h = '%012x7%03x%s%015x' % (int(time.time() * 1000), random.getrandbits(12), random.choice('89ab'), random.getrandbits(60))
+    return '-'.join((h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+locks = []
+def lock(i):
+    os.makedirs(home + '/thread-writer-locks', exist_ok=True)
+    locks.append(open('%s/thread-writer-locks/%s.lock' % (home, i), 'w'))
+if there('codex-opens'):
+    for i in open(logs + '/codex-opens').read().split(): lock(i)
+resumed, cid = cid, cid or new_id(); lock(cid); fcntl.flock(locks[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+def save(*items):
+    if not find(cid):
+        d = home + '/sessions/2026/01/02'; os.makedirs(d, exist_ok=True)
+        with open('%s/rollout-2026-01-02T00-00-00-%s.jsonl' % (d, cid), 'x') as f: f.write(json.dumps(dict(type='session_meta', cwd=os.getcwd())) + '\n')
+    with open(find(cid), 'a') as f: f.write(json.dumps(dict(items=items)) + '\n')
+if said: save(dict(type='userMessage', id='u', content=[dict(type='text', text=' '.join(said))]))
+def close(*_):
+    if find(cid) and there('codex-last-words'): time.sleep(0.5); save(dict(type='agentMessage', id='l', text='Last words.'))
+    sys.exit(129)
+signal.signal(signal.SIGHUP, close)
+if not resumed: time.sleep(0.01); lock(new_id())            # a subagent of it
+with open(logs + '/codex-ready', 'a') as f: f.write(cid + '\n')
+if there('codex-runs'): os.rename(logs + '/codex-runs', logs + '/codex-ran'); subprocess.run(['sh', logs + '/codex-ran'])
+while True: signal.pause()
+'''
 STUBS = {
     'claude': LOG + AGENT,                       # agents stay alive like the real thing
     # grok export ID: Markdown from grok-export-ID.md, as the real one prints it
     'grok': LOG + '[ "$1" = export ] && { cat "$STUB_LOG/grok-export-$2.md" 2>/dev/null; exit; }\n' + AGENT,
     'pi': PI,
+    'codex': CODEX,
     'ssh': SSH,
     'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
     'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
@@ -175,7 +245,7 @@ class Env(unittest.TestCase):
             p.chmod(0o755)
         (self.tmp / 'py').mkdir(); (self.tmp / 'py/sitecustomize.py').write_text(SITECUSTOMIZE)
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_', 'PI_'))}
+               if not k.startswith(('TMUX', 'DEV_SESSION', 'SSH_', 'GIT_', 'GROK_', 'PI_', 'CODEX_'))}
         env.update(HOME=str(self.home), TMUX_TMPDIR=str(self.sock),
                    REMOTE_HOME=str(self.rhome), REMOTE_TMUX_TMPDIR=str(self.rsock),
                    STUB_LOG=str(self.logs), PATH=str(stubs) + os.pathsep + env.get('PATH', ''), PYTHONPATH=str(self.tmp / 'py'),
@@ -718,7 +788,7 @@ class UsageErrors(Env):
         r = self.ds('api', 'extra', ok=False)                  # nothing specific to show: the commands
         self.assertIn('Usage:', r.stderr)
         self.assertIn('  dev-session machine list', r.stderr)
-        self.assertIn('Choose one: --claude, --grok, --pi or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
+        self.assertIn('Choose one: --claude, --grok, --pi, --codex or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
 
     def test_errors_with_examples_skip_the_command_list(self):
@@ -729,7 +799,7 @@ class UsageErrors(Env):
     def test_mistyped_command_does_not_start_a_session(self):
         r = self.ds('lst', '--detach', ok=False)
         self.assertIn('Did you mean: dev-session list', r.stderr)
-        self.assertIn('add --claude, --grok, --pi, --terminal or --folder', r.stderr)
+        self.assertIn('add --claude, --grok, --pi, --codex, --terminal or --folder', r.stderr)
         self.assertIn('Did you mean: dev-session stop api?', self.ds('stpo', 'api', ok=False).stderr)
         self.assertIn('options start with --', self.ds('api', 'extra', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
@@ -1515,7 +1585,7 @@ class SwitchAgent(Env):
     def test_refusals_change_nothing(self):
         self.start_claude(); self.ds('plain', '--detach')
         before = (self.sessions(), self.record('work'), self.record('plain'))
-        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok, pi. Did you mean grok?'),
+        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok, pi, codex. Did you mean grok?'),
                            (('claude', 'work'), 'work already runs Claude Code'),
                            (('grok', 'plain'), 'plain is a plain terminal'),
                            (('grok', 'nope'), 'No session'),
@@ -2018,6 +2088,16 @@ class MoveCode(Move):
         self.assertEqual(len({cid, v['conversation_id'], back['conversation_id']}), 3); self.assertEqual(first.read_bytes(), before)
         self.assertIn('PELICAN.', pi_files(self.home, back['conversation_id'])[0].read_text())
 
+    def test_codex_session_moves_with_its_code_and_back(self):
+        self.ds('x', '--codex', '--wt', '--folder', 'shop', '--detach'); w = self.dev / 'shop-wt-x'
+        cid = Codex.cid(self, 'x'); codex_write(self.home, cid, *codex_talk('PELICAN.')); (w / 'README').write_text('uncommitted\n')
+        out = self.ds('move', 'x', '--to', 'box', '--yes').stdout
+        self.assertIn('code x at', out); self.assertIn('Codex gets a transcript', out)
+        there = self.rhome / 'dev/shop-wt-x'; Codex.cid(self, 'x', self.rhome / '.local/share/dev-session')
+        self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); (there / 'README').write_text('changed there\n')
+        self.ds('move', 'x', '--to', 'local', '--yes')                             # into the worktree it left
+        self.assertEqual(self.record('x')['cwd'], str(w)); self.assertEqual((w / 'README').read_text(), 'changed there\n')
+
     def test_other_worktrees_inside_the_folder_stay(self):
         self.g('local', 'worktree', 'add', '-q', '-b', 'inner', str(self.wt('local') / 'trees/inner'))
         self.move('box'); self.assert_there('local', 'box'); self.assertFalse((self.wt('box') / 'trees').exists())
@@ -2114,10 +2194,10 @@ class Pi(Env):
         count = len(self.log('pi')); self.ds('stop', 'p', '--yes'); self.ds('p', '--detach', env=env)
         return self.wait_log('pi', count + 1)[-1]
 
-    def turns(self, cid, **env):
+    def turns(self, cid, agent='pi', **env):
         code = ('import importlib.machinery as m, importlib.util as u, json, sys; l = m.SourceFileLoader("ds", sys.argv[1]);'
-                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s); print(json.dumps(s.AGENTS["pi"].turns(sys.argv[2])))')
-        return json.loads(self.run_python(code, str(BIN), cid, **env))
+                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s); print(json.dumps(s.AGENTS[sys.argv[3]].turns(sys.argv[2])))')
+        return json.loads(Pi.run_python(self, code, str(BIN), cid, agent, **env))
 
     def run_python(self, code, *args, **env):
         return subprocess.run([sys.executable, '-B', '-c', code, *args], env=dict(self.env, **env), check=True, capture_output=True, text=True).stdout
@@ -2331,6 +2411,265 @@ class PiMove(Move):
         self.assertEqual(list((self.rhome / '.pi').glob('**/*.jsonl')), []); self.assertTrue(pi_files(self.home, cid))
 
 
+def codex_files(home, cid):
+    return sorted((home / '.codex/sessions').glob('*/*/*/rollout-*-%s.jsonl' % cid))
+
+def codex_write(home, cid, *items):
+    """A saved conversation as the stub reads it: each item in a turn of its own, as the app server gives them."""
+    d = home / '.codex/sessions/2026/01/02'; d.mkdir(parents=True, exist_ok=True)
+    f = d / ('rollout-2026-01-02T00-00-00-%s.jsonl' % cid)
+    old = f.read_text() if f.exists() else json.dumps(dict(type='session_meta')) + '\n'
+    f.write_text(old + ''.join(json.dumps(dict(items=[dict(id='i%d' % i, **x)])) + '\n' for i, x in enumerate(items)))
+    return f
+
+def codex_user(text): return dict(type='userMessage', content=[dict(type='text', text=text, text_elements=[])])
+def codex_says(text): return dict(type='agentMessage', text=text)
+def codex_ran(command, output, code=0, **kw):
+    return dict(type='commandExecution', command=shlex.join(['/bin/zsh', '-lc', command]), aggregatedOutput=output, exitCode=code, **kw)
+
+def codex_talk(word):
+    return codex_user('Remember %s' % word), dict(type='reasoning', summary=['SECRET THOUGHT'], content=[]), codex_ran('echo hi', 'hi\nmore'), codex_says('Noted %s' % word)
+
+FRESH = ['--no-daemon']                                  # how codex is started, without a message
+def resumed(cid): return ['resume', cid, '--no-daemon']
+
+
+class Codex(Env):
+    """Codex as an agent. It chooses the ID of a conversation itself, so dev-session finds out which one its process has."""
+    def cid(self, name='c', data=None):
+        """The conversation ID, once it is recorded."""
+        f = (data or self.data) / (name + '.json')
+        return wait_for(lambda: f.exists() and json.loads(f.read_text())['conversation_id'], what='the conversation ID of %s' % name)
+
+    def ready(self, count=1):
+        return wait_for(lambda: (self.logs / 'codex-ready').exists() and len((self.logs / 'codex-ready').read_text().split()) >= count
+                        and (self.logs / 'codex-ready').read_text().split(), what='codex %d' % count)
+
+    def start(self, *args):
+        self.ds('c', '--codex', *args, '--detach')
+        return self.cid()
+
+    def restart(self, env=None):
+        count = len(self.log('codex')); self.ds('stop', 'c', '--yes'); r = self.ds('c', '--detach', env=env)
+        return self.wait_log('codex', count + 1)[-1], r
+
+    def turns(self, cid, **env):
+        return Pi.turns(self, cid, agent='codex', **env)
+
+    def watchers(self):
+        """The background processes of this test that look for an ID."""
+        started = [repr(json.loads(f.read_text()).get('agent_started')) for f in self.data.glob('*.json')]
+        out = subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True).stdout.splitlines()
+        return [x for x in out if any(x.endswith('_watch-id ' + t) for t in started)]
+
+    def test_start_stop_and_resume(self):
+        cid = self.start('--folder', 'my project'); self.assertEqual(self.ready(), [cid])
+        self.assertEqual(self.log('codex'), [FRESH]); self.assertEqual(self.record('c')['cwd'], str(self.dev / 'my project'))
+        argv, r = self.restart(); self.assertEqual((argv, r.stderr), (FRESH, ''))               # never used: nothing saved
+        new = wait_for(lambda: self.record('c')['conversation_id'] != cid and self.record('c')['conversation_id'], what='a new ID')
+        self.assertEqual(self.ready(2)[-1], new)
+        f = codex_write(self.home, new, *codex_talk('PELICAN.')); before = f.read_bytes()
+        self.assertEqual(self.restart()[0], resumed(new)); self.assertEqual(self.ready(3)[-1], new)
+        self.assertEqual((f.read_bytes(), self.record('c')['conversation_id']), (before, new))
+        wait_for(lambda: not self.watchers(), what='the end of the search')
+
+    def test_several_in_the_same_folder_at_once(self):
+        names = ['c%d' % i for i in range(4)]
+        ps = [subprocess.Popen([sys.executable, str(BIN), n, '--codex', '--folder', 'same', '--detach'], env=self.env, cwd=self.home,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names]
+        self.assertEqual([p.wait() for p in ps], [0] * 4)
+        ids = {n: self.cid(n) for n in names}; self.assertEqual(set(ids.values()), set(self.ready(4)))
+        for n in names:                                                                         # each the one its own process has locked
+            pid = self.tmux('list-panes', '-t', '=%s:' % n, '-F', '#{pane_pid}').stdout.strip()
+            held = subprocess.run(['lsof', '-p', pid], capture_output=True, text=True).stdout if sys.platform == 'darwin' else \
+                ' '.join(os.readlink(x) for x in pathlib.Path('/proc', pid, 'fd').iterdir() if x.is_symlink())
+            self.assertIn(ids[n], held)
+
+    def test_id_is_found_after_a_late_sign_in_and_a_rename(self):
+        (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
+        r = self.ds('switch-agent', 'claude', 'c', ok=False); self.assertIn('Codex has not started a conversation in c yet', r.stderr)
+        self.ds('rename', 'c', 'd'); self.assertEqual(len(self.watchers()), 1)
+        self.assertIsNone(self.record('d')['conversation_id'])
+        (self.logs / 'codex-login').unlink(); self.assertEqual([self.cid('d')], self.ready())
+        wait_for(lambda: not self.watchers(), what='the end of the search')
+
+    def test_search_goes_on_while_the_session_is_renamed(self):
+        # The search itself, without its pauses and without tmux, while the record changes its name all the time.
+        load = ('import importlib.machinery as m, importlib.util as u, sys; l = m.SourceFileLoader("ds", sys.argv[1]);'
+                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s);')
+        search = 's.exists = lambda n: s.record(n).exists(); s.find_id = lambda n: None; s.time.sleep = lambda x: None; print(flush=True); s.keep_looking(1.5)'
+        rename = ('names = ["c", "d"]\nfor _ in range(500):\n    with s.Lock(): s.record(names[0]).replace(s.record(names[1]))\n    names.reverse()')
+        self.data.mkdir(parents=True); (self.data / '.lock').touch()
+        (self.data / 'c.json').write_text(json.dumps(dict(agent='codex', agent_started=1.5, conversation_id=None)))
+        with subprocess.Popen([sys.executable, '-B', '-c', load + search, str(BIN)], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            p.stdout.readline()                                                                 # it has begun
+            subprocess.run([sys.executable, '-B', '-c', load + '\n' + rename, str(BIN)], env=self.env, check=True)
+            running = p.poll() is None; p.kill(); self.assertTrue(running, p.stderr.read())
+
+    def test_search_ends_with_the_session(self):
+        (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
+        wait_for(self.watchers, what='the search'); self.ds('stop', 'c', '--yes'); wait_for(lambda: not self.watchers(), what='the end of the search')
+        (self.logs / 'codex-login').unlink()
+        r = self.ds('c', '--detach'); self.assertIn('No Codex conversation is recorded for c, so it starts a new one', r.stderr)
+        self.assertEqual(self.ready()[-1], self.cid())
+
+    def test_search_leaves_nothing_behind(self):
+        (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
+        search, = wait_for(self.watchers, what='the search')
+        def running(): return search in subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True).stdout.splitlines()
+        self.assertTrue(running())
+        shutil.rmtree(self.data); self.kill_server(); wait_for(lambda: not running(), what='the end of the search')
+        self.assertFalse(self.data.exists())                                                    # as after uninstall --purge
+
+    def test_started_by_npm_and_with_other_locks_open(self):
+        old = '01900000-0000-7000-8000-000000000001'                                            # made long before: never its own
+        (self.logs / 'codex-below').touch(); (self.logs / 'codex-opens').write_text(old)
+        self.assertEqual([self.start()], self.ready())
+
+    def test_codex_in_a_split_does_not_count(self):
+        (self.logs / 'codex-login').touch(); self.ds('c', '--codex', '--detach'); self.wait_log('codex', 1)
+        other = self.tmp / 'logs2'; other.mkdir()                                               # the one in the split need not sign in
+        self.tmux('split-window', '-b', '-t', '=c:', '-e', 'STUB_LOG=%s' % other, 'exec codex --no-daemon')
+        wait_for((other / 'codex-ready').exists, what='codex in the split')
+        self.assertIn('has not started a conversation', self.ds('switch-agent', 'claude', 'c', ok=False).stderr)
+        (self.logs / 'codex-login').unlink(); self.assertEqual([self.cid()], self.ready())
+
+    def test_restored_after_a_reboot(self):
+        cid = self.start(); codex_write(self.home, cid, *codex_talk('PELICAN.'))
+        self.kill_server(); self.ds('restore')
+        wait_for(lambda: 'Codex was stopped by a reboot' in self.tmux('capture-pane', '-p', '-t', '=c:').stdout, what='placeholder')
+        self.assertEqual(len(self.log('codex')), 1)
+        self.ds('c', '--detach'); self.assertEqual(self.wait_log('codex', 2)[-1], resumed(cid))
+
+    def test_archived_compressed_and_moved_conversations_are_resumed(self):
+        cid = self.start(); f = codex_write(self.home, cid, *codex_talk('PELICAN.'))
+        f = f.rename(f.with_name(f.name + '.zst')); self.assertEqual(self.restart()[0], resumed(cid))
+        (self.home / '.codex/archived_sessions').mkdir(); f.rename(self.home / '.codex/archived_sessions' / f.name)
+        self.assertEqual(self.restart()[0], resumed(cid))
+        (self.home / '.codex').rename(self.tmp / 'codex-home'); self.env['CODEX_HOME'] = str(self.tmp / 'codex-home')
+        self.kill_server(); self.ds('c', '--detach'); self.assertEqual(self.wait_log('codex', 4)[-1], resumed(cid))
+
+    def test_adopt_and_set_id(self):
+        self.tmux('new-session', '-d', '-s', 'old', '-c', str(self.dev)); self.ds('adopt', 'old', '--codex'); self.ds('stop', 'old', '--yes')
+        self.assertIn('No Codex conversation ID recorded for old', self.ds('old', '--detach', ok=False).stderr)
+        cid = '01900000-0000-7000-8000-000000000002'; codex_write(self.home, cid, *codex_talk('PELICAN.'))
+        self.ds('set-id', 'old', '--id', cid); self.ds('old', '--detach'); self.assertEqual(self.wait_log('codex', 1)[-1], resumed(cid))
+
+    def test_doctor(self):
+        self.assertRegex(self.ds('doctor').stdout, r'(?m)^codex +%s$' % re.escape(str(self.tmp / 'stubs/codex')))
+
+    def test_turns(self):
+        cid = str(uuid.uuid4()); self.assertIsNone(self.turns(cid))
+        f = codex_write(self.home, cid, codex_user('First.'), *codex_talk('PELICAN.')[1:], codex_user('$ds list'),
+                    codex_ran('ls nofile', 'No such file\n', 1), codex_ran('make', 'done', source='userShell'),
+                    dict(type='fileChange', status='completed', changes=[dict(path='a.txt'), dict(path='b.txt')]),
+                    dict(type='fileChange', status='declined', changes=[dict(path='c.txt')]),
+                    dict(type='mcpToolCall', server='docs', tool='find', arguments=dict(query='otters'), result=dict(content=[dict(type='text', text='two')]), error=None),
+                    dict(type='mcpToolCall', server='docs', tool='get', arguments={}, result=None, error=dict(message='gone')),
+                    dict(type='webSearch', query='herons'), dict(type='contextCompaction'), dict(type='unheard_of', what=1),
+                    dict(type='plan', text='The plan.'), codex_says('Done.')); before = f.read_bytes()
+        self.assertEqual(self.turns(cid), [
+            dict(role='user', text='First.'), dict(role='tools', text='shell: echo hi → hi'), dict(role='assistant', text='Noted PELICAN.'),
+            dict(role='user', text='$ds list'),
+            dict(role='tools', text='shell: ls nofile → error: No such file\n!: make → done\nedit: a.txt, b.txt\nedit: c.txt → error: declined\n'
+                                    'docs.find: otters → two\ndocs.get → error: gone\nweb search: herons'),
+            dict(role='assistant', text='The plan.\n\nDone.')])
+        self.assertEqual(f.read_bytes(), before)
+        (self.logs / 'codex-unreadable').touch(); self.assertIsNone(self.turns(cid))
+
+
+class CodexSwitch(SwitchAgent):
+    """switch-agent with Codex, in every direction."""
+    for _t in [t for t in dir(SwitchAgent) if t.startswith('test_')]: locals()[_t] = None      # those don't run again here
+    del _t
+    switched, cid = PiSwitch.switched, Codex.cid
+
+    def test_claude_to_codex_and_back_and_again(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'))
+        argv = self.switched('codex', 1); self.assertEqual(argv[:2], ['--no-daemon', '--'])
+        text = self.handoff(argv); self.assertIn('from Claude Code to Codex', text); self.assertIn('Remember PELICAN.', text)
+        xid = self.cid('work'); f, = wait_for(lambda: codex_files(self.home, xid), what='the first message saved')
+        codex_write(self.home, xid, codex_says('Summary.'), codex_user('Now OTTER.'), codex_ran('cat notes.txt', 'ok')); before = f.read_bytes()
+        argv = self.switched('claude', 2); self.assertEqual(argv[:2], ['--resume', cid])
+        text = self.handoff(argv); self.assertIn('Now OTTER.', text); self.assertIn('- shell: cat notes.txt → ok', text)
+        for old in ('Remember PELICAN.', 'taking over'): self.assertNotIn(old, text)
+        self.assertEqual(f.read_bytes(), before)                            # only read
+        self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'), ('user', '%s back' % self.HANDOFF), ('assistant', 'And HERON.'))
+        argv = self.switched('codex', 2); self.assertEqual(argv[:4], [*resumed(xid), '--'])            # its own conversation
+        text = self.handoff(argv); self.assertIn('And HERON.', text); self.assertNotIn('OTTER', text)
+        self.assertEqual(self.record('work')['conversation_id'], xid)
+
+    def test_grok_to_codex_and_back(self):
+        self.ds('work', '--grok', '--detach'); self.wait_log('grok', 1); gid = self.record('work')['conversation_id']
+        self.grok_said(gid, '## User\n\nRemember KITE.\n')
+        self.assertIn('Remember KITE.', self.handoff(self.switched('codex', 1)))
+        xid = self.cid('work'); wait_for(lambda: codex_files(self.home, xid), what='the first message saved')
+        codex_write(self.home, xid, codex_says('Saw KITE, and a WREN.'))
+        argv = self.switched('grok', 2); self.assertEqual(argv[:2], ['--resume', gid]); self.assertIn('a WREN.', self.handoff(argv))
+
+    def test_from_inside_at_once(self):
+        # Codex itself runs the command, perhaps before the background search has recorded its conversation.
+        out = self.tmp / 'out'
+        (self.logs / 'codex-runs').write_text('%s %s switch-agent claude > %s 2>&1\n' % (sys.executable, BIN, out))
+        self.ds('work', '--codex', '--detach')
+        wait_for(lambda: self.record('work')['agent'] == 'claude', what='the switch')
+        self.assertIn('Switching work from Codex to Claude Code', out.read_text()); self.assertEqual(self.record('work')['conversations'], {'codex': Codex.ready(self)[0]})
+
+    def test_waits_for_the_last_lines(self):
+        self.ds('work', '--codex', '--detach'); codex_write(self.home, self.cid('work'), codex_user('Remember KITE.')); (self.logs / 'codex-last-words').touch()
+        Codex.ready(self); self.assertIn('Last words.', self.handoff(self.switched('claude', 1)))
+
+    def test_codex_that_does_not_start_puts_the_old_one_back(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'x')); before = self.record('work'); (self.logs / 'codex-fails').touch()
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
+        self.assertIn('Codex stopped as soon as it started', self.ds('switch-agent', 'codex', 'work', ok=False).stderr)
+        self.assertEqual(self.record('work'), before)
+
+    def test_codex_is_put_back_when_the_other_does_not_start(self):
+        self.ds('work', '--codex', '--detach'); old = self.cid('work'); (self.logs / 'claude-fails').touch()      # never used, so it gets a new ID
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'
+        self.assertIn('Claude Code stopped as soon as it started', self.ds('switch-agent', 'claude', 'work', ok=False).stderr)
+        self.assertEqual(self.wait_log('codex', 2)[-1], FRESH); new = self.cid('work')
+        self.assertNotEqual(new, old); self.assertEqual(Codex.ready(self, 2)[-1], new)
+
+
+class CodexMove(Move):
+    """move of a Codex session: a new conversation there, with a transcript."""
+    for _t in [t for t in dir(Move) if t.startswith('test_')]: locals()[_t] = None             # those don't run again here
+    del _t
+    cid = Codex.cid
+
+    def begin(self, save=True):
+        for k in self.homes: (self.homes[k][2] / 'api').mkdir()
+        self.ds('api', '--codex', '--folder', 'api', '--detach'); cid = self.cid('api')
+        if save: codex_write(self.home, cid, *codex_talk('PELICAN.'))
+        return cid
+
+    def test_there_and_back(self):
+        cid = self.begin(); first, = codex_files(self.home, cid); before = first.read_bytes()
+        out = self.ds('move', 'api', '--to', 'box', ok=False).stdout; self.assertIn('Codex gets a transcript of the conversation', out)
+        self.ds('move', 'api', '--to', 'box', '--yes'); new = self.cid('api', self.rhome / '.local/share/dev-session')
+        self.assertNotEqual(new, cid); self.assertEqual((self.live('box'), self.live('local'), self.rec('local')), ({'api'}, set(), None))
+        argv = self.wait_log('codex', 2)[-1]; self.assertEqual(argv[:2], ['--no-daemon', '--'])
+        text = pathlib.Path(re.search(r'The conversation so far is in (\S+)\. Read', argv[-1])[1]).read_text()
+        self.assertIn('Remember PELICAN.', text); self.assertIn('- shell: echo hi → hi', text); self.assertNotIn('SECRET', text)
+        wait_for(lambda: codex_files(self.rhome, new), what='the first message saved'); codex_write(self.rhome, new, codex_says('And OTTER.'))
+        self.ds('move', 'api', '--to', 'local', '--yes'); back = self.cid('api'); self.assertEqual(len({cid, new, back}), 3)
+        text = pathlib.Path(re.search(r'is in (\S+)\. Read', self.wait_log('codex', 3)[-1][-1])[1]).read_text()
+        self.assertIn('And OTTER.', text); self.assertEqual(first.read_bytes(), before)
+
+    def test_never_saved_conversation_starts_fresh_there(self):
+        self.begin(save=False)
+        self.assertIn('no saved conversation was found, so Codex starts a new one', self.ds('move', 'api', '--to', 'box', '--yes').stdout)
+        self.assertEqual(self.wait_log('codex', 2)[-1], FRESH)
+
+    def test_goes_back_when_codex_does_not_work_there(self):
+        cid = self.begin(); (self.rhome / 'codex-broken').touch()
+        r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False)
+        self.assertIn('Codex stopped right after it was started', r.stderr); self.assert_not_moved(cid, r)
+        self.assertEqual(self.log('codex')[-1], resumed(cid))
+
+
 class InstallUpgrade(Env):
     def test_setup_installs_restore_hook_and_is_idempotent(self):
         _, work = self.checkout()
@@ -2382,6 +2721,22 @@ class InstallUpgrade(Env):
         (prompts / 'ds.md').write_text('mine\n')                        # someone else's /ds is left alone
         self.assertIn('Skipped /ds: %s' % (prompts / 'ds.md'), self.sh('bash', str(work / 'setup.sh')))
         self.assertEqual((prompts / 'ds.md').read_text(), 'mine\n')
+
+    def test_setup_installs_codex_skills(self):
+        _, work = self.checkout()
+        skills = self.home / '.codex/skills'
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
+        self.assertFalse((self.home / '.codex').exists())               # no codex: nothing for it
+        skills.parent.mkdir()                                           # installed later: the next upgrade adds them
+        for _ in range(2): self.sh('bash', str(work / 'setup.sh'))
+        src = (work / 'skills/dev-session/SKILL.md').read_text()
+        self.assertEqual({str(p.relative_to(skills)) for p in skills.rglob('*') if p.is_file()},
+                         {s + f for s in ('dev-session/', 'ds/') for f in ('SKILL.md', 'agents/openai.yaml')})
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), src.replace('name: dev-session\n', 'name: ds\n', 1))
+        self.assertIn('allow_implicit_invocation: false', (skills / 'ds/agents/openai.yaml').read_text())
+        shutil.rmtree(skills / 'ds'); (skills / 'ds').mkdir(); (skills / 'ds/SKILL.md').write_text('mine\n')      # someone else's is left alone
+        self.assertIn('Skipped /ds: %s' % (skills / 'ds/SKILL.md'), self.sh('bash', str(work / 'setup.sh')))
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), 'mine\n'); self.assertFalse((skills / 'ds/agents').exists())
 
     def test_setup_rejects_options(self):
         _, work = self.checkout()
@@ -2672,6 +3027,22 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.assertEqual(list(agent.iterdir()), [])                                         # prompts/ was made by setup
         self.setup_sh(self.work, '--yes'); shutil.rmtree(self.home / '.pi')
         self.assertNotIn('.pi', self.uninstall()); self.assertFalse((self.home / '.pi').exists()); self.assertFalse(self.exe.exists())
+
+    def test_with_codex(self):
+        # A Codex folder with a skill of the user's own, and a running Codex session, which uninstall leaves alone.
+        skills, moved = self.home / '.codex/skills', self.tmp / 'other codex'
+        (skills / 'review').mkdir(parents=True); (skills / 'review/SKILL.md').write_text('mine\n')
+        self.conf.write_text(self.CONF); self.start_server(); files, server = self.files(), self.server()
+        self.assertIn('add the same commands to %s, for Codex' % skills, self.setup_sh(self.checkout_once(), ok=False).stdout)
+        self.first_install(); self.assertEqual({p.name for p in skills.iterdir()}, {'review', 'dev-session', 'ds'})
+        moved.mkdir(); self.ds('upgrade', exe=self.exe, env=dict(self.env, CODEX_HOME=str(moved))); self.assertTrue((moved / 'skills/ds/agents/openai.yaml').exists())
+        self.ds('x', '--codex', '--folder', str(self.dev), '--detach', exe=self.exe); Codex.cid(self, 'x')
+        pane = ('list-panes', '-t', 'x:', '-F', '#{pane_pid} #{pane_dead}'); pid = self.tmux(*pane).stdout
+        out = self.uninstall(); self.assertIn('~/.codex/skills/ds/SKILL.md', out); self.assertIn('~/.codex/skills/dev-session/agents/openai.yaml', out)
+        self.assertEqual(self.tmux(*pane).stdout, pid); os.kill(int(pid.split()[0]), 0)       # the agent itself, still running
+        self.tmux('kill-session', '-t', '=x'); self.assertEqual(list(moved.iterdir()), [])
+        self.assert_same(self.server(), server)
+        self.assert_same({k: v for k, v in self.files().items() if not k.startswith(('.local', '.codex/thread-writer-locks'))}, files)
 
     def test_file_the_user_put_there_since_stays(self):
         self.first_install()

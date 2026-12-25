@@ -630,11 +630,25 @@ class Listing(Env):
         self.ds('three', '--detach')
         self.ds('stop', 'three', '--yes')
         rows = {r['name']: r for r in json.loads(self.ds('list', '--json').stdout)}
-        self.assertEqual(set(rows), {'one', 'two', 'raw'})   # stopped sessions are hidden
+        self.assertEqual(set(rows), {'one', 'two', 'raw'})   # /ds and the popups list only open sessions
         self.assertEqual((rows['two']['agent'], rows['two']['state']), ('claude', 'running'))
         self.assertEqual(rows['raw']['agent'], '-')
+        rows = {r['name']: r['state'] for r in json.loads(self.ds('list', '--json', '--stopped').stdout)}
+        self.assertEqual(rows['three'], 'stopped'); self.assertEqual(set(rows), {'one', 'two', 'raw', 'three'})
         table = self.ds('list').stdout.splitlines()
         self.assertEqual(table[0].split(), ['MACHINE', 'NAME', 'AGENT', 'STATE', 'CWD'])
+        self.assertEqual(table[4].split()[1:4], ['three', 'shell', 'stopped']); self.assertIn('dev-session NAME', table[5])
+
+    def test_only_stopped_sessions(self):
+        self.ds('one', '--detach'); self.ds('stop', 'one', '--yes')
+        out = self.ds('list').stdout
+        self.assertRegex(out, r'local\s+one\s+shell\s+stopped'); self.assertNotIn('No sessions', out)
+        self.ds('rm', 'one', '--yes'); self.assertIn('No sessions', self.ds('list').stdout)
+
+    def test_stopped_name_reused_by_a_plain_tmux_session(self):
+        self.ds('one', '--detach'); self.ds('stop', 'one', '--yes')
+        self.tmux('new-session', '-d', '-s', 'one')
+        self.assertEqual([(r['name'], r['state']) for r in json.loads(self.ds('list', '--json', '--stopped').stdout)], [('one', 'running')])
 
     def test_offline_state(self):
         self.ds('one', '--detach')
@@ -647,9 +661,9 @@ class Listing(Env):
 
     def test_help_hides_plumbing(self):
         out = self.ds('--help').stdout
-        for word in ('machine add', 'upgrade', 'move NAME --to M', '--claude', '--folder', '--wt', '--set-root'):
+        for word in ('machine add', 'upgrade', 'move NAME --to M', '--claude', '--folder', '--wt', '--set-root', 'dev-session restore '):
             self.assertIn(word, out)
-        for word in ('--detach', '--cwd', '--json', 'adopt', 'set-id', 'restore', '_move', '--project', '--main'):
+        for word in ('--detach', '--cwd', '--json', 'adopt', 'set-id', '_move', '--project', '--main'):
             self.assertNotIn(word, out)
 
 
@@ -1019,6 +1033,33 @@ class Restore(Env):
         self.assertIn('nothing to restore', self.ds('restore').stdout)
         self.assertEqual(self.sessions(), {'live'})
 
+    def test_login_hook_does_not_reopen_a_closed_session(self):
+        """Every install runs the hook while tmux runs, without a terminal."""
+        self.ds('live', '--detach'); self.ds('gone', '--detach'); self.ds('stop', 'gone', '--yes')
+        self.assertIn('nothing to restore', self.ds('restore').stdout); self.assertEqual(self.sessions(), {'live'})
+
+    def test_reopens_the_session_closed_last_then_the_one_before(self):
+        self.ds('live', '--detach')
+        for n in ('first', 'second', 'third'): self.ds(n, '--claude', '--detach')
+        cid = self.record('second')['conversation_id']; self.wait_log('claude', 3); self.transcript(cid)
+        for n in ('first', 'third', 'second'): self.ds('stop', n, '--yes')
+        r = self.ds('restore', '--detach')
+        self.assertIn('Session second running', r.stdout); self.assertIn('closed last', r.stdout)
+        self.assertEqual(self.sessions(), {'live', 'second'})
+        self.assertEqual(self.wait_log('claude', 4)[-1], ['--resume', cid])      # its own conversation
+        self.assertIn('Session third running', self.ds('restore', '--detach').stdout)
+        self.assertIn('Session first running', self.ds('restore', '--detach').stdout)
+        r = self.ds('restore', '--detach', ok=False)
+        self.assertIn('No closed session', r.stderr); self.assertEqual(self.sessions(), {'live', 'first', 'second', 'third'})
+
+    def test_reopens_a_session_stopped_before_it_kept_the_time(self):
+        self.ds('live', '--detach')
+        for n in ('older', 'newer'):
+            self.ds(n, '--detach'); self.ds('stop', n, '--yes')
+            p = self.home / '.local/share/dev-session' / (n + '.json'); v = json.loads(p.read_text()); del v['stopped_at']; p.write_text(json.dumps(v))
+        old = self.home / '.local/share/dev-session/older.json'; os.utime(old, (1, 1))
+        self.assertIn('Session newer running', self.ds('restore', '--detach').stdout)
+
 
 class Machines(Env):
     def test_add_installs_and_registers(self):
@@ -1069,6 +1110,15 @@ class Machines(Env):
         out = self.ds('list', exe=exe).stdout
         self.assertRegex(out, r'local\s+here\s')
         self.assertRegex(out, r'box\s+there\s')
+        self.ds('stop', 'there', '--machine', 'box', '--yes', exe=exe)
+        out = self.ds('list', exe=exe).stdout
+        self.assertRegex(out, r'box\s+there\s+shell\s+stopped'); self.assertLess(out.index('there2'), out.index('stopped'))
+        # an older dev-session there doesn't know --stopped: its open sessions are still listed
+        real = self.rhome / '.local/bin/dev-session'; old = real.with_name('ds-old'); real.rename(old)
+        real.write_text('#!/bin/sh\nfor a; do [ "$a" = --stopped ] && { echo "unrecognized arguments: --stopped" >&2; exit 2; }; done\nexec "%s" "%s" "$@"\n' % (sys.executable, old))
+        real.chmod(0o755)
+        out = self.ds('list', exe=exe).stdout
+        self.assertRegex(out, r'box\s+there2\s'); self.assertNotIn('unreachable', out); self.assertNotIn('stopped', out)
 
     def test_unreachable_machine_listed(self):
         cfg = self.home / '.config/tmux-session-manager'

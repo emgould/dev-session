@@ -116,7 +116,8 @@ To remove it from another machine, run `dev-session uninstall --machine NAME` fi
 | `dev-session paste` | Run by an iTerm2 key: [paste images and files](#paste-images-and-files-iterm2-on-a-mac) into a session on any machine |
 | `dev-session --set-root DIR` | Change the machine's project folder |
 | `dev-session list` | Every session on every machine: running, waiting or offline |
-| `dev-session stop NAME` | Close a session. It leaves the list and doesn't come back after a reboot, but `dev-session NAME` continues it: same agent, folder and conversation |
+| `dev-session stop NAME` | Close a session. It doesn't come back after a reboot and `dev-session list` shows it as `stopped`, at the end; `dev-session NAME` continues it: same agent, folder and conversation |
+| `dev-session restore` | Reopen the session you closed last, for example with Ctrl+B `X`. Run it again for the one before. `/ds restore` does the same from an agent |
 | `dev-session rm NAME` | Close a session and forget it, so NAME starts fresh. Also removes one you stopped earlier. Its folder is removed only if it is empty and dev-session made it. Your files, worktrees, branches and the agent's own history are kept |
 | `dev-session rename OLD NEW` | Give a session a new name, on any machine. A running agent keeps running with its conversation, and the tab keeps its place. Its folder, worktree, branch and conversation keep their names |
 | `dev-session switch-agent AGENT [NAME]` | Hand a session (by default the one you are in) to another agent, such as `grok`, in the same tab and folder. The new agent is given a transcript of the conversation: every message, and one line per tool call. Switching back resumes the first agent's own conversation, with a transcript of what was said since |

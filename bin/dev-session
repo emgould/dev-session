@@ -8,7 +8,7 @@
   dev-session NAME --wt [--folder DIR]
                                    new session NAME in a git worktree (branch NAME) of the
                                    project you are in, or of DIR
-  dev-session list                 every session on every machine
+  dev-session list                 every session on every machine, stopped ones last
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
                                    Its folder goes only if it is empty and dev-session made it
@@ -962,7 +962,8 @@ def restore():
     if count: arrange_tabs()
     print('Restored %d session(s); agents were not started.' % count)
 
-def local_sessions():
+def local_sessions(stopped=False):
+    """This machine's session rows. With stopped, also the stopped ones that dev-session NAME continues."""
     live = set(tmux_out('list-sessions', '-F', '#{session_name}').split())
     rows = []
     for n, v in records().items():
@@ -972,6 +973,9 @@ def local_sessions():
     for n in sorted(live - {r['name'] for r in rows}):
         rows.append(dict(name=n, agent='-', state='running',
                          cwd=tmux_out('display-message', '-p', '-t', '=' + n + ':', '#{pane_current_path}').strip()))
+    if stopped:
+        rows += [dict(name=n, agent=v['agent'], state='stopped', cwd=v['cwd'])
+                 for n, v in sorted(records().items()) if not v.get('enabled') and n not in live]
     return rows
 
 
@@ -1026,20 +1030,23 @@ def install_remote(name, m):
     finally:
         subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], 'rm -f ' + shlex.quote(tarball)], capture_output=True)
 
-def machine_sessions(m):
-    """Machine m's session rows, or None if it is unreachable."""
+def machine_sessions(m, stopped=False):
+    """Machine m's session rows, or None if it is unreachable. With stopped, also its stopped sessions."""
     try:
-        r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'], remote_command(m, ['list', '--json'])],
+        r = subprocess.run(['ssh', *SSH_OPTS, '-o', 'BatchMode=yes', m['host'],
+                            remote_command(m, ['list', '--json', *(['--stopped'] if stopped else [])])],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        if r.returncode == 2 and stopped and '--stopped' in r.stderr:
+            return machine_sessions(m)                    # an older dev-session there: without its stopped sessions
         return json.loads(r.stdout) if r.returncode == 0 else None
     except (subprocess.TimeoutExpired, ValueError):
         return None
 
-def remote_sessions(ms):
+def remote_sessions(ms, stopped=False):
     """{machine name: its session rows, or None if unreachable}, asking every machine at once."""
     if not ms: return {}
     with concurrent.futures.ThreadPoolExecutor(len(ms)) as ex:
-        return dict(zip(ms, ex.map(machine_sessions, ms.values())))
+        return dict(zip(ms, ex.map(lambda m: machine_sessions(m, stopped), ms.values())))
 
 def forward(m, extra=(), wait=False):
     """Run this same dev-session command on machine m, in this terminal. With wait, come back with its exit code."""
@@ -1363,22 +1370,26 @@ def machine_list():
 
 
 # ---------------------------------------------------------------- commands
-def cmd_list(as_json):
-    rows = [dict(r, machine='local') for r in local_sessions()]
+def cmd_list(as_json, stopped=False):
+    """The table also has stopped sessions, at the end. JSON has them only with stopped: /ds and the popups list open ones."""
+    rows = [dict(r, machine='local') for r in local_sessions(stopped or not as_json)]
     if as_json:
         print(json.dumps(rows)); return
-    for mname, remote in remote_sessions(machines()).items():
+    for mname, remote in remote_sessions(machines(), stopped=True).items():
         if remote is None:
             rows.append(dict(machine=mname, name='-', agent='-', state='unreachable', cwd=''))
         else:
             rows += [dict(x, machine=mname) for x in remote]
     if not rows:
         print('No sessions. Start one with: dev-session NAME'); return
+    rows.sort(key=lambda r: r['state'] == 'stopped')   # stable: open sessions first, as before
     cols = ['machine', 'name', 'agent', 'state', 'cwd']
     width = {c: max(len(c), *(len(str(r[c])) for r in rows)) for c in cols}
     print('  '.join(c.upper().ljust(width[c]) for c in cols).rstrip())
     for r in rows:
         print('  '.join(str(r[c]).ljust(width[c]) for c in cols).rstrip())
+    if any(r['state'] == 'stopped' for r in rows):
+        print('A stopped session continues with: dev-session NAME. To forget one: dev-session rm NAME')
 
 def other_snapshot_services():
     # Report (never modify) other tmux snapshot/restore mechanisms, such as
@@ -3245,6 +3256,7 @@ def main():
     p.add_argument('--reload', action='store_true', help=argparse.SUPPRESS)   # Ctrl+B r
     p.add_argument('--session', help=argparse.SUPPRESS)                    # the tmux id of the session to move
     p.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--stopped', action='store_true', help=argparse.SUPPRESS)   # list --json: stopped sessions too
     p.add_argument('--snapshots-only', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     cmd, args = a.command, a.args
@@ -3297,7 +3309,7 @@ def main():
     if cmd == 'upgrade':
         not_a_spoke(); cmd_upgrade(a.machine or 'local'); return
     if cmd == 'list' and a.machine in (None, 'local'):
-        cmd_list(a.json); return
+        cmd_list(a.json, a.stopped); return
 
     if a.machine not in (None, 'local'):
         m = machine_named(a.machine, machines())

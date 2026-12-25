@@ -508,11 +508,25 @@ class Listing(Env):
         self.ds('three', '--detach')
         self.ds('stop', 'three', '--yes')
         rows = {r['name']: r for r in json.loads(self.ds('list', '--json').stdout)}
-        self.assertEqual(set(rows), {'one', 'two', 'raw'})   # stopped sessions are hidden
+        self.assertEqual(set(rows), {'one', 'two', 'raw'})   # /ds and the popups list only open sessions
         self.assertEqual((rows['two']['agent'], rows['two']['state']), ('claude', 'running'))
         self.assertEqual(rows['raw']['agent'], '-')
+        rows = {r['name']: r['state'] for r in json.loads(self.ds('list', '--json', '--stopped').stdout)}
+        self.assertEqual(rows['three'], 'stopped'); self.assertEqual(set(rows), {'one', 'two', 'raw', 'three'})
         table = self.ds('list').stdout.splitlines()
         self.assertEqual(table[0].split(), ['MACHINE', 'NAME', 'AGENT', 'STATE', 'CWD'])
+        self.assertEqual(table[4].split()[1:4], ['three', '-', 'stopped']); self.assertIn('dev-session NAME', table[5])
+
+    def test_only_stopped_sessions(self):
+        self.ds('one', '--detach'); self.ds('stop', 'one', '--yes')
+        out = self.ds('list').stdout
+        self.assertRegex(out, r'local\s+one\s+-\s+stopped'); self.assertNotIn('No sessions', out)
+        self.ds('rm', 'one', '--yes'); self.assertIn('No sessions', self.ds('list').stdout)
+
+    def test_stopped_name_reused_by_a_plain_tmux_session(self):
+        self.ds('one', '--detach'); self.ds('stop', 'one', '--yes')
+        self.tmux('new-session', '-d', '-s', 'one')
+        self.assertEqual([(r['name'], r['state']) for r in json.loads(self.ds('list', '--json', '--stopped').stdout)], [('one', 'running')])
 
     def test_offline_state(self):
         self.ds('one', '--detach')
@@ -947,6 +961,15 @@ class Machines(Env):
         out = self.ds('list', exe=exe).stdout
         self.assertRegex(out, r'local\s+here\s')
         self.assertRegex(out, r'box\s+there\s')
+        self.ds('stop', 'there', '--machine', 'box', '--yes', exe=exe)
+        out = self.ds('list', exe=exe).stdout
+        self.assertRegex(out, r'box\s+there\s+-\s+stopped'); self.assertLess(out.index('there2'), out.index('stopped'))
+        # an older dev-session there doesn't know --stopped: its open sessions are still listed
+        real = self.rhome / '.local/bin/dev-session'; old = real.with_name('ds-old'); real.rename(old)
+        real.write_text('#!/bin/sh\nfor a; do [ "$a" = --stopped ] && { echo "unrecognized arguments: --stopped" >&2; exit 2; }; done\nexec "%s" "%s" "$@"\n' % (sys.executable, old))
+        real.chmod(0o755)
+        out = self.ds('list', exe=exe).stdout
+        self.assertRegex(out, r'box\s+there2\s'); self.assertNotIn('unreachable', out); self.assertNotIn('stopped', out)
 
     def test_unreachable_machine_listed(self):
         cfg = self.home / '.config/tmux-session-manager'

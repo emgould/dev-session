@@ -2816,7 +2816,7 @@ class Agy(Env):
     def test_adopt_and_set_id(self):
         self.ds('a', '--agy', '--detach'); self.wait_log('agy', 1); cid = self.record('a')['conversation_id']; self.ds('rm', 'a', '--yes')
         self.tmux('new-session', '-d', '-s', 'old', '-c', str(self.dev)); self.ds('adopt', 'old', '--agy'); self.ds('stop', 'old', '--yes')
-        self.assertIn('No Agy conversation ID recorded for old', self.ds('old', '--detach', ok=False).stderr)
+        self.assertIn('No Antigravity conversation ID recorded for old', self.ds('old', '--detach', ok=False).stderr)
         self.ds('set-id', 'old', '--id', cid[:8]); self.assertIn('It needs the full ID', self.ds('old', '--detach', ok=False).stderr)
         self.ds('set-id', 'old', '--id', cid); self.ds('old', '--detach'); self.assertEqual(self.wait_log('agy', 2)[-1], continued(cid))
 

@@ -1,7 +1,7 @@
 ---
 name: dev-session
 description: Open or start a dev-session tmux session on this machine and switch the user's terminal to it. Only when the user types /dev-session or /ds.
-argument-hint: "[NAME [--claude|--grok|--pi|--agy|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | switch-agent AGENT | move NAME --to MACHINE [--with-code|--conversation-only] | sessions | machine-list]"
+argument-hint: "[NAME [--claude|--grok|--pi|--codex|--agy|--terminal] [--folder DIR] | NAME --wt | NAME --wt WT | stop NAME | rm NAME | rename OLD NEW | switch-agent AGENT | move NAME --to MACHINE [--with-code|--conversation-only] | sessions | machine-list]"
 disable-model-invocation: true
 ---
 
@@ -10,6 +10,8 @@ disable-model-invocation: true
 The user typed `/dev-session` (or `/ds`) with these arguments: `$ARGUMENTS`
 
 Pi drops the quotes around an argument. If you are Pi and some of the words only make sense as one argument (a folder with spaces), quote them again in the command.
+
+If you are Codex: the user typed `$dev-session` (or `$ds`), and the arguments are the words after it in their message. Wherever this text says `/ds` or `/dev-session`, say `$ds` or `$dev-session` to the user. Your sandbox stops `dev-session` and `tmux` from reaching tmux, so ask to run each of these commands outside the sandbox from the start, and tell the user why.
 
 If you are Antigravity: the arguments are the words after the command in the user's message. If your terminal sandbox is on, `dev-session` and `tmux` can't reach tmux from inside it, so ask to run each of these commands outside the sandbox from the start, and tell the user why.
 
@@ -23,10 +25,10 @@ Sessions always run on **this** machine, the one you are running on. Never add `
   1. Run `dev-session list --json` and find NAME. If its `state` is `running` or `waiting`, ask the user to confirm, because whatever runs in it is closed. If NAME is the session you are running in, say that this ends your conversation too. If it isn't running or isn't listed, don't ask.
   2. Run `dev-session stop NAME --machine local --yes` or `dev-session rm NAME --machine local --yes` and show the user the result. Stop there; don't switch sessions.
 - **`rename OLD NEW`:** run `dev-session rename OLD NEW --machine local` and show the user the result. Don't ask first: a running agent keeps running. Stop there; don't switch sessions.
-- **`switch-agent AGENT`:** hands the session you are running in to another agent (`claude`, `grok`, `pi` or `agy`), with a transcript of the conversation so far. Switching back later resumes your own conversation.
+- **`switch-agent AGENT`:** hands the session you are running in to another agent (`claude`, `grok`, `pi`, `codex` or `agy`), with a transcript of the conversation so far. Switching back later resumes your own conversation.
   1. Tell the user, in one message, that this conversation ends now and their tab reopens with AGENT, which is given the transcript.
   2. Then, as your last step, run `dev-session switch-agent AGENT --machine local`. Run nothing after it. If it prints an error instead of "Switching …", show the error.
-- **`move NAME --to MACHINE`:** closes an agent session and continues it on another machine (`local` is this one). A session in a project's main folder moves only its conversation, into the same folder there as that folder is. A session in a worktree can take its Git branch and uncommitted changes along (never ignored files such as `.env`), or move only its conversation into the project's main folder there. Claude and Pi continue their own conversation; Grok and Antigravity get a transcript in a new conversation.
+- **`move NAME --to MACHINE`:** closes an agent session and continues it on another machine (`local` is this one). A session in a project's main folder moves only its conversation, into the same folder there as that folder is. A session in a worktree can take its Git branch and uncommitted changes along (never ignored files such as `.env`), or move only its conversation into the project's main folder there. Claude and Pi continue their own conversation; Grok, Codex and Antigravity get a transcript in a new conversation.
   1. Run `dev-session` with the arguments as typed, without `--yes`, and with `</dev/null` at the end. It shows what would be moved and stops with "Not moved". Show the user the folders, the code line and every note. If it says the session is in a Git worktree, so its code moves too, ask the user whether the code should go along or only the conversation; otherwise just ask them to confirm. On any other error, show it (with the command it suggests) and stop.
   2. Run the same command with `--yes --detach`, plus `--conversation-only` if the user wants only the conversation moved from a worktree, and show the user the result. Stop there; don't switch sessions.
 - **Anything else:** the arguments are a dev-session command, e.g. `api`, `api --terminal` or `api --wt web-test`. Go to step 3.
@@ -53,7 +55,7 @@ Run the command on this machine, detached:
 dev-session <command> --inherit <agent> --machine local --detach
 ```
 
-`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok, `pi` in Pi, `agy` in Antigravity. If you are none of these, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--pi`, `--agy`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it (in the project folder, or beside the current session's folder when that is a subfolder named after its session), and `--wt` uses the project of the tab you are in.
+`<agent>` is what you are: `claude` in Claude Code, `grok` in Grok, `pi` in Pi, `codex` in Codex, `agy` in Antigravity. If you are none of these, leave out `--inherit`. With it, a new session runs the same agent as this one, unless the user's options say otherwise (`--claude`, `--grok`, `--pi`, `--codex`, `--agy`, `--terminal`). Never add those options, or `--folder`, yourself: without `--folder` a new session gets the folder named after it (in the project folder, or beside the current session's folder when that is a subfolder named after its session), and `--wt` uses the project of the tab you are in.
 
 Do not add `--detach` or `--machine local` if the command already has them. If the command has `--machine` with another machine's name, don't run it: tell the user that `/dev-session` only works on this machine and that they can run the command in a terminal instead.
 

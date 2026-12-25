@@ -2,7 +2,7 @@
 """dev-session: persistent tmux sessions for shells and coding agents.
 
   dev-session                      pick a session and attach
-  dev-session NAME [--claude|--grok|--pi|--agy|--terminal] [--folder DIR] [--machine M]
+  dev-session NAME [--claude|--grok|--pi|--codex|--agy|--terminal] [--folder DIR] [--machine M]
                                    start, attach to, or bring back a session
   dev-session NAME --wt WT         new session WT in a git worktree beside NAME's folder
   dev-session NAME --wt [--folder DIR]
@@ -73,6 +73,11 @@ def exists(n):
 
 def pane_pids(n):
     return [int(x) for x in tmux_out('list-panes', '-s', '-t', '=' + n, '-F', '#{pane_pid}').split()]
+
+def agent_pid(n):
+    """The process of session n's first pane, where its agent runs; the user may have split the tab since."""
+    panes = [x.split() for x in tmux_out('list-panes', '-s', '-t', '=' + n, '-F', '#{pane_id} #{pane_pid}').splitlines()]
+    return int(min(panes, key=lambda x: int(x[0][1:]))[1]) if panes else None
 
 def alive(pid):
     try: os.kill(pid, 0)
@@ -244,6 +249,14 @@ class Agent:
 
     def resume(self, cid):
         return [self.name, '--resume', cid]
+
+    # An agent that gives its conversations their IDs itself sets own_ids and has the method working_on. Its start
+    # ignores cid, and the ID is recorded once the agent has made the conversation (see watch_id).
+    own_ids = False
+
+    def working_on(self, pid, since):
+        """The IDs of the conversations made after the time since that process pid has open now (only if own_ids)."""
+        raise NotImplementedError
 
     def turns(self, cid):
         """Conversation cid as a list of turns: dict(role='user' | 'assistant' | 'tools', text=...), where a
@@ -498,6 +511,117 @@ class Pi(Agent):
                     elif b.get('type') == 'toolCall': t.call(b.get('id'), b.get('name', 'tool'), b.get('arguments'))
         return t.out
 
+def child_processes(pid):
+    out = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True).stdout
+    return [int(a) for a, b in (x.split() for x in out.splitlines()) if int(b) == pid]
+
+def open_files(pid):
+    """The paths of the files process pid has open."""
+    if sys.platform == 'darwin':
+        out = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', str(pid), '-Fn'], capture_output=True, text=True, errors='replace').stdout
+        return [x[1:] for x in out.splitlines() if x.startswith('n')]
+    out = []
+    for f in glob.glob('/proc/%d/fd/*' % pid):
+        try: out.append(os.readlink(f))
+        except OSError: pass                                # closed in the meantime
+    return out
+
+class Codex(Agent):
+    """Codex 0.156 or newer. It always runs with --no-daemon: otherwise its background server, shared by every Codex on
+    the machine, has the conversation and runs the commands, outside the session: it would go on after the session is
+    closed, and /ds would not know its tab."""
+    name, label = 'codex', 'Codex'
+    own_ids = True
+    # No copies_files: what Codex saves belongs to the account it is signed in with, which can be another one there.
+
+    @staticmethod
+    def home():
+        return pathlib.Path(os.environ.get('CODEX_HOME') or H / '.codex')
+
+    def saved(self, cid):
+        # sessions/YEAR/MONTH/DAY/rollout-TIME-ID.jsonl, written with the first message. Codex compresses older ones (.zst)
+        # and keeps archived ones apart; it resumes both.
+        name = 'rollout-*-%s.jsonl*' % glob.escape(cid)
+        return any(next(self.home().glob(d + name), None) for d in ('sessions/*/*/*/', 'archived_sessions/'))
+
+    def start(self, n, cid):  # noqa: ARG002 (codex takes neither a name nor an ID)
+        return ['codex', '--no-daemon']
+
+    def resume(self, cid):
+        return ['codex', 'resume', cid, '--no-daemon']
+
+    def with_prompt(self, argv, prompt):
+        return [*argv, '--', prompt]
+
+    def working_on(self, pid, since):
+        # Codex holds thread-writer-locks/ID.lock open as long as it works on a conversation. It can open the lock of another
+        # one for a moment, but the ID starts with the time it was made. Installed with npm, codex runs below a Node process.
+        for p in (pid, *child_processes(pid)):
+            ids = [m[1] for m in (re.search(r'/thread-writer-locks/([0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f-]{21})\.lock$', f) for f in open_files(p)) if m]
+            ids = {x for x in ids if int(x.replace('-', '')[:12], 16) / 1000 >= since}
+            if ids: return ids
+        return set()
+
+    def turns(self, cid):
+        # Codex's own app server reads every format it has saved conversations in, and leaves out what it added itself.
+        if not self.saved(cid): return None
+        try: pages = self.read(cid)
+        except (OSError, ValueError, KeyError, TypeError): return None
+        t = Turns()
+        for turn in pages:
+            for i in turn.get('items') or []:
+                kind, key = i.get('type'), i.get('id')
+                if kind == 'userMessage':
+                    t.add('user', '\n'.join(c.get('text', '') for c in i.get('content') or [] if c.get('type') == 'text').strip())
+                elif kind in ('agentMessage', 'plan'): t.add('assistant', str(i.get('text', '')).strip())
+                elif kind == 'commandExecution':
+                    t.call(key, '!' if i.get('source') == 'userShell' else 'shell', dict(command=self.typed(str(i.get('command', '')))))
+                    t.result(key, i.get('aggregatedOutput'), i.get('exitCode'))
+                elif kind == 'fileChange':
+                    t.call(key, 'edit', dict(path=', '.join(str(c.get('path')) for c in i.get('changes') or [])))
+                    if i.get('status') != 'completed': t.result(key, i.get('status'), True)
+                elif kind == 'mcpToolCall':
+                    t.call(key, '%s.%s' % (i.get('server'), i.get('tool')), i.get('arguments'))
+                    error = i.get('error')
+                    t.result(key, error.get('message') if error else (i.get('result') or {}).get('content'), error)
+                elif kind == 'collabAgentToolCall': t.call(key, str(i.get('tool')), dict(prompt=i.get('prompt')))
+                elif kind == 'webSearch': t.call(key, 'web search', dict(query=i.get('query')))
+        return t.out
+
+    @staticmethod
+    def typed(command):
+        """A command without the shell Codex runs it in: /bin/zsh -lc 'ls' is ls."""
+        try: parts = shlex.split(command)
+        except ValueError: return command
+        return parts[2] if len(parts) == 3 and parts[1] in ('-c', '-lc') else command
+
+    @staticmethod
+    def read(cid):
+        """The turns of conversation cid, oldest first, from `codex app-server`: JSON lines on stdin and stdout."""
+        p = subprocess.Popen(['codex', 'app-server'], cwd=str(H), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, encoding='utf-8', errors='replace')
+        late = threading.Timer(60, p.kill); late.start()
+        def send(**d): p.stdin.write(json.dumps(dict(d)) + '\n'); p.stdin.flush()
+        def ask(number, method, **params):
+            send(id=number, method=method, params=params)
+            for line in p.stdout:
+                d = json.loads(line)
+                if d.get('id') == number and 'method' not in d: return d['result']
+            raise ValueError('codex app-server stopped')
+        try:
+            ask(0, 'initialize', clientInfo=dict(name='dev-session', title='dev-session', version='1'))
+            send(method='initialized')
+            out, cursor, number = [], None, 1
+            while True:
+                page = ask(number, 'thread/turns/list', threadId=cid, itemsView='full', sortDirection='asc', limit=100, cursor=cursor)
+                out += page['data']; cursor = page.get('nextCursor'); number += 1
+                if not cursor: return out
+        finally:
+            try: p.stdin.close(); p.wait(10)                # it ends with its input
+            except (OSError, subprocess.TimeoutExpired): p.kill(); p.wait()
+            late.cancel(); p.stdout.close()
+
+
 class Agy(Agent):
     """Google's Antigravity CLI. It takes no ID for a new conversation, but makes an empty one when asked over the Agent
     Client Protocol (agy acp) and says which. So that comes first, and agy then always continues a conversation that exists."""
@@ -603,7 +727,7 @@ class Agy(Agent):
                 t.result(i, (error and d.get('error')) or text, error)
         return t.out
 
-AGENTS = {a.name: a for a in (Claude(), Grok(), Pi(), Agy())}
+AGENTS = {a.name: a for a in (Claude(), Grok(), Pi(), Codex(), Agy())}
 
 def conversation_exists(agent, cid):
     """True once the agent has saved the conversation, so it can be resumed."""
@@ -621,18 +745,64 @@ def program(n, v):
         return shell_argv()
     if agent not in AGENTS:
         raise SystemExit('Unknown agent ' + agent)
-    if not cid:
-        raise SystemExit('No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID'
-                         % (agent.capitalize(), n, n))
-    # The ID is known at launch: the agent accepts the one dev-session chose, or
-    # makes the conversation first (begin). One that was never used has nothing
-    # to resume; start it fresh. The caller saves v, with the ID.
+    own = AGENTS[agent].own_ids
+    if not cid and not (own and 'agent_started' in v): raise SystemExit(no_id(n, v))
+    # The other agents accept a caller-chosen session ID, or make the conversation
+    # first (begin), so the ID is known at launch. A conversation that was never
+    # used has nothing to resume; start it fresh. The caller saves v, with the ID.
     # An ID recorded by hand (set-id) may be a title rather than a UUID; it
     # always names an existing conversation.
-    if AGENTS[agent].saved(cid) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', cid):
+    if cid and (AGENTS[agent].saved(cid) or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', cid)):
         return AGENTS[agent].resume(cid)
-    v['conversation_id'] = cid = AGENTS[agent].begin(cid, v['cwd'] if os.path.isdir(v['cwd']) else str(H))
+    if own:
+        if not cid and v['agent_started']:
+            print('No %s conversation is recorded for %s, so it starts a new one. If it had one, stop it and record the ID: '
+                  'dev-session set-id %s --id ID' % (AGENTS[agent].label, n, n), file=sys.stderr)
+        v.update(conversation_id=None, agent_started=time.time())     # the caller saves it and calls watch_id
+    else:
+        v['conversation_id'] = cid = AGENTS[agent].begin(cid, v['cwd'] if os.path.isdir(v['cwd']) else str(H))
     return AGENTS[agent].start(n, cid)
+
+def no_id(n, v):
+    a = AGENTS[v['agent']]
+    if a.own_ids and 'agent_started' in v:
+        return ('%s has not started a conversation in %s yet: it may be waiting for you to sign in or to answer a question. Open it with: '
+                'dev-session %s' % (a.label, n, n))
+    return 'No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID' % (a.label, n, n)
+
+def find_id(n):
+    """Record the ID that session n's agent gave the conversation it started, if it has by now. Returns the record."""
+    v = load(n)
+    if not v or v.get('conversation_id') or not v.get('agent_started') or v['agent'] not in AGENTS or not AGENTS[v['agent']].own_ids: return v
+    agent, pid = AGENTS[v['agent']], agent_pid(n)
+    ids = agent.working_on(pid, v['agent_started']) if pid else None
+    if ids:
+        time.sleep(0.2)                                     # still open, so not one it only looked at
+        ids &= agent.working_on(pid, v['agent_started'])
+    if not ids: return v
+    with Lock():
+        now = load(n)                                       # it may have changed in the meantime
+        if now and not now.get('conversation_id') and now.get('agent_started') == v['agent_started']:
+            now['conversation_id'] = min(ids); save(n, now)     # the first: those of its subagents come after it
+        return now
+
+def watch_id(v):
+    """After an agent with own_ids was started for record v: find the ID in the background, which can take until the user
+    has signed in. Without a tab name, because the session can be renamed."""
+    if v['agent'] in AGENTS and AGENTS[v['agent']].own_ids and not v.get('conversation_id'):
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), '_watch-id', repr(v['agent_started'])], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def keep_looking(started):
+    began = time.monotonic()
+    while True:
+        if not (D / '.lock').exists(): return               # dev-session's records were removed: don't make the folder again
+        with Lock():                                        # not while it is being renamed
+            n = next((k for k, v in records().items() if v.get('agent_started') == started and not v.get('conversation_id')), None)
+            if not n or not exists(n): return
+        try: find_id(n)
+        except FileNotFoundError: pass                      # renamed or removed since
+        time.sleep(0.3 if time.monotonic() - began < 60 else 3)
 
 def in_pane(argv):
     """argv for tmux, which gives it to a shell. With exec the pane's process is the program itself, not a
@@ -645,9 +815,13 @@ def check_executable(argv):
 
 
 # ---------------------------------------------------------------- sessions
+def new_conversation(agent):
+    """The part of a record that names a conversation that is still to be started."""
+    if agent in AGENTS and AGENTS[agent].own_ids: return dict(conversation_id=None, agent_started=0)
+    return dict(conversation_id=str(uuid.uuid4()) if agent != 'shell' else None)
+
 def fresh_record(agent, cwd):
-    return dict(agent=agent, cwd=str(cwd), conversation_id=str(uuid.uuid4()) if agent != 'shell' else None,
-                started_at=time.time(), enabled=True)
+    return dict(agent=agent, cwd=str(cwd), **new_conversation(agent), started_at=time.time(), enabled=True)
 
 def requested_folder(a, n=None):
     """The --folder for a new session, or the folder named after it, made if needed.
@@ -758,7 +932,7 @@ def open_session(n, a, fresh=None, prompt=None):
             argv = agent_argv(n, v); check_executable(argv)
             run('tmux', 'respawn-pane', '-k', '-t', '=' + n + ':', '-c', v['cwd'], in_pane(argv))
             run('tmux', 'set-option', '-t', '=' + n + ':', '-u', WAITING)
-            v['enabled'] = True; save(n, v)
+            v['enabled'] = True; save(n, v); watch_id(v)
         return
     if v is None:
         v = fresh or new_record(n, a)
@@ -766,7 +940,7 @@ def open_session(n, a, fresh=None, prompt=None):
     if prompt and v['agent'] in AGENTS: argv = AGENTS[v['agent']].with_prompt(argv, prompt)
     cwd = v['cwd'] if pathlib.Path(v['cwd']).is_dir() else str(H)
     run('tmux', 'new-session', '-d', '-s', n, '-c', cwd, in_pane(argv))
-    v['enabled'] = True; save(n, v)
+    v['enabled'] = True; save(n, v); watch_id(v)
     arrange_tabs(new=n)
 
 def arrange_tabs(new=None, move=None, step=0):
@@ -959,8 +1133,9 @@ def switch_agent(n, target):
                          'Start an agent session instead: dev-session NAME --%s' % (n, target))
     if source == target: raise SystemExit('%s already runs %s.' % (n, AGENTS[target].label))
     if source not in AGENTS: raise SystemExit('Unknown agent ' + source)
-    if not cid: raise SystemExit('No %s conversation ID recorded for %s; record it with: dev-session set-id %s --id ID'
-                                 % (AGENTS[source].label, n, n))
+    if not cid:
+        v = find_id(n) or v
+        if not v.get('conversation_id'): raise SystemExit(no_id(n, v))
     check_executable([target])
     pane = os.getenv('TMUX_PANE')
     inside = exists(n) and pane and tmux_out('display-message', '-p', '-t', pane, '#{session_name}').strip() == n
@@ -996,8 +1171,9 @@ def handover(n, target):
         """Bring back what ran before, and stop with why."""
         if live:
             tmux_ok('respawn-pane', '-k', '-t', t, '-c', cwd, in_pane(agent_argv(n, v)))
+            if not v['conversation_id']: save(n, v); watch_id(v)
+            elif v['conversation_id'] != cid: save(n, v)          # a new one that the agent made (begin)
             tmux_ok('set-option', '-p', '-t', t, '-u', 'remain-on-exit')
-            if v['conversation_id'] != cid: save(n, v)
             raise SystemExit('Not switched: %s %s runs %s again, continuing its conversation.' % (why, n, AGENTS[source].label))
         tmux_ok('kill-session', '-t', '=' + n); arrange_tabs()
         raise SystemExit('Not switched: %s Nothing was changed.' % why)
@@ -1024,7 +1200,7 @@ def handover(n, target):
     except OSError as e:
         put_back('the transcript could not be written (%s).' % e.strerror)
     convs = dict(v.get('conversations', {}), **{source: cid})
-    w = dict(v, agent=target, conversation_id=convs.get(target) or str(uuid.uuid4()), conversations=convs,
+    w = dict(v, agent=target, **(dict(conversation_id=convs[target]) if target in convs else new_conversation(target)), conversations=convs,
              segments=segs[-50:], segment_start=len(handed_turns(target, convs[target])) if target in convs else 0)
     prompt = ('%s you are taking over session %s from %s. The conversation so far is in %s. Read all of it, then '
               'the files you need: they are current. Reply with a short summary of where things stand, and wait for '
@@ -1038,7 +1214,7 @@ def handover(n, target):
         time.sleep(0.1)
     tmux_ok('set-option', '-p', '-t', t, '-u', 'remain-on-exit')
     tmux_ok('set-option', '-t', t, '-u', WAITING)
-    w['enabled'] = True; save(n, w)
+    w['enabled'] = True; save(n, w); watch_id(w)
     return 'Switched %s to %s. It was given the conversation so far: %s' % (n, AGENTS[target].label, path)
 
 def remove_made_folder(cwd, v):
@@ -1629,6 +1805,8 @@ BLOCK = (b'# >>> dev-session: its tmux settings. Yours below win. "dev-session u
          b'# <<< dev-session <<<')
 CONF_LINES = tuple(os.fsencode('source-file "%s"' % (C / f)) for f in ('tmux.conf', 'local.tmux.conf'))
 SKILL = 'skills/dev-session/SKILL.md', 0o644, b'# /dev-session'
+# For Codex, what disable-model-invocation in the skill is for the other agents.
+POLICY = 'skills/dev-session/openai.yaml', 0o644, b'# dev-session: Codex runs this skill only when the user types it.'
 FILES = [   # path, file in the repository, mode, a line that only dev-session's own has (None: in its own folder)
     (H / '.local/bin/dev-session', 'bin/dev-session', 0o755, b'"""dev-session: persistent tmux sessions for shells and coding agents.'),
     (H / '.local/bin/tmux-find', 'bin/tmux-find', 0o755, b'# Ctrl+B f and F in tmux: find a file or folder by name, look at it and open it.'),
@@ -1649,12 +1827,16 @@ def setup_state():
     return st
 
 def all_files(st):
-    """FILES, and /dev-session and /ds for Pi as prompt templates (in its folder and where setup put them before:
-    PI_CODING_AGENT_DIR can change) and for Antigravity as skills, as far as their folders exist."""
-    paths = [Pi.home() / 'prompts' / (s + '.md') for s in ('dev-session', 'ds')]
-    paths += [p for p in map(pathlib.Path, st['files']) if p.parent.name == 'prompts']
-    skills = [Agy.home() / 'skills' / s / 'SKILL.md' for s in ('dev-session', 'ds')] if Agy.home().is_dir() else []
-    return [*FILES, *((p, *SKILL) for p in [*(p for p in dict.fromkeys(paths) if p.parents[1].is_dir()), *skills])]
+    """FILES, and /dev-session and /ds for Pi as prompt templates and for Codex and Antigravity as skills: in their folders and where setup
+    put them before (PI_CODING_AGENT_DIR and CODEX_HOME can change), as far as those folders exist."""
+    names, before = ('dev-session', 'ds'), [pathlib.Path(p) for p in st['files']]
+    paths = [Pi.home() / 'prompts' / (s + '.md') for s in names]
+    paths += [p for p in before if p.parent.name == 'prompts']
+    skills = [Codex.home() / 'skills' / s for s in names]
+    skills += [p.parents[1] for p in before if p.name == 'openai.yaml']
+    return [*FILES, *((p, *SKILL) for p in dict.fromkeys(paths) if p.parents[1].is_dir()),
+            *(x for d in dict.fromkeys(skills) if d.parents[1].is_dir() for x in ((d / 'SKILL.md', *SKILL), (d / 'agents/openai.yaml', *POLICY))),
+            *((Agy.home() / 'skills' / s / 'SKILL.md', *SKILL) for s in names if Agy.home().is_dir())]
 
 def save_setup(st):
     t = SETUP.with_suffix('.tmp'); t.write_text(json.dumps(st, indent=2)); t.replace(SETUP)
@@ -1878,6 +2060,7 @@ def setup(src, packages):
     (C / 'source').write_text(str(src) + '\n'); save_setup(st)
     for path, name, mode, mark in all_files(st):
         new = (src / name).read_bytes()
+        if name == POLICY[0] and (own_file(st, path.parents[1] / 'SKILL.md', SKILL[2]) == 'theirs' or own_file(st, path, mark) == 'theirs'): continue
         if name == SKILL[0]:
             command = path.parent.name if path.name == 'SKILL.md' else path.stem
             if own_file(st, path, mark) == 'theirs': print('Skipped /%s: %s exists and is not ours' % (command, path)); continue
@@ -2080,6 +2263,7 @@ EXAMPLES = {   # option: [(command, note)]
     '--claude': [('dev-session api --claude --folder api', '')],
     '--grok': [('dev-session api --grok --folder api', '')],
     '--pi': [('dev-session api --pi --folder api', '')],
+    '--codex': [('dev-session api --codex --folder api', '')],
     '--agy': [('dev-session api --agy --folder api', '')],
     '--folder': [('dev-session api --claude --folder api', 'DIR is relative to the project folder, or a full path')],
     '--wt': [('dev-session api --wt web-test', 'new session web-test in a worktree of session api'),
@@ -2538,9 +2722,11 @@ def move_look(q, _):
     if v['agent'] == 'shell': raise SystemExit('%s is a plain terminal: it has no conversation to move. Start a new one there instead.' % n)
     if v['agent'] not in AGENTS: raise SystemExit('%s runs %s, which dev-session does not know.' % (n, v['agent']))
     agent = AGENTS[v['agent']]
+    if not v.get('conversation_id'):
+        v = find_id(n) or v
     cid, cwd = v.get('conversation_id') or '', pathlib.Path(v['cwd'])
     if not cid or (agent.copies_files and not re.fullmatch(UUID_RE, cid)):
-        raise SystemExit('No conversation ID is recorded for %s; record it with: dev-session set-id %s --id ID' % (n, n))
+        raise SystemExit(no_id(n, v))
     if not cwd.is_dir(): raise SystemExit('The folder of %s is gone: %s' % (n, cwd))
     saved = bool(agent.files(cid)) if agent.copies_files else agent.saved(cid)
     if saved and not agent.copies_files and agent.turns(cid) is None:
@@ -2695,7 +2881,7 @@ def conversation_open(cid):
     """An agent is running with this conversation. The tmux server doesn't count: its command line
     stays that of the first session it started."""
     out = subprocess.run(['ps', '-axww', '-o', 'args='], capture_output=True, text=True, errors='replace').stdout
-    return any(re.search(r'--(resume|session-id|conversation) ' + re.escape(cid) + r'(\s|$)', x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
+    return any(re.search(r'(--resume|--session-id|--conversation|codex resume) ' + re.escape(cid) + r'(\s|$)', x) and os.path.basename(x.split(None, 1)[0]) != 'tmux' for x in out.splitlines())
 
 def pack_code(q, to):
     """Write the Git objects the target doesn't have to file to. Returns the code they are for."""
@@ -2911,14 +3097,14 @@ def move_receive(q, stdin):
                     prompt = ('%s you are continuing session %s, which was moved to this machine from %s. The conversation so far is in %s. '
                               'Read all of it, then the files you need. Reply with a short summary of where things stand, and wait for my '
                               'next instruction.' % (MOVE_HANDOFF, n, q['from'], path))
-            new = v['conversation_id']
+            new = v['conversation_id']                            # None if the agent is still to choose it
             if new != cid: v['past'] = [*q.get('past', []), cid][-50:]    # see code_target
             def close():
                 if (load(n) or {}).get('move') == q['token']: record(n).unlink()
                 pids = pane_pids(n)
                 if exists(n): tmux_ok('kill-session', '-t', '=' + n)
                 deadline = time.monotonic() + 15
-                while (conversation_open(v['conversation_id']) or any(alive(p) for p in pids)) and time.monotonic() < deadline: time.sleep(0.1)
+                while ((v['conversation_id'] and conversation_open(v['conversation_id'])) or any(alive(p) for p in pids)) and time.monotonic() < deadline: time.sleep(0.1)
                 arrange_tabs()
             undo.append(close)
             open_session(n, argparse.Namespace(terminal=False), v, prompt)
@@ -3377,6 +3563,8 @@ def main():
 
     if cmd == '_setup' and args:                          # setup.sh: the repository, then the programs it installed
         setup(pathlib.Path(args[0]), args[1:]); return
+    if cmd == '_watch-id' and args:                       # see watch_id
+        keep_looking(float(args[0])); return
     if cmd == 'paste':
         if args: p.error('paste takes nothing after it: dev-session paste')
         paste(); return

@@ -17,7 +17,7 @@ Everyone taking part agrees to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 bin/dev-session            the CLI (one Python file, standard library only)
 config/tmux.conf           keys, menu and footer
 platform/restore_hook.py   launchd / systemd hook that restores sessions at login
-skills/dev-session/        the /dev-session and /ds commands for Claude Code, Grok, Pi and Antigravity
+skills/dev-session/        the /dev-session and /ds commands for Claude Code, Grok, Pi, Codex and Antigravity
 setup.sh                   installer
 tests/test_integration.py  integration tests (CI on macOS and Linux)
 AGENTS.md                  setup instructions for AI agents (CLAUDE.md points to it)
@@ -45,12 +45,13 @@ The tests use a throwaway home folder and tmux socket, so they never touch your 
 - **Keep the docs in step.** If a command or option changes, update the usage text at the top of `bin/dev-session`, the README, and AGENTS.md (which AI agents follow to install it).
 - **Existing installs keep working.** Config and install paths still use the old name `tmux-session-manager`; don't rename them without a migration.
 
-## Adding an agent (Codex, …)
+## Adding an agent (Gemini, …)
 
-Everything about an agent is in one class in `bin/dev-session`, beside `Claude`, `Grok`, `Pi` and `Agy`:
+Everything about an agent is in one class in `bin/dev-session`, beside `Claude`, `Grok`, `Pi`, `Codex` and `Agy`:
 
 1. Write the class. The comments in `Agent` say what each method returns:
    - `start` and `resume`: the command that starts a conversation with the ID it is given, and the one that continues it;
+   - `own_ids` with `working_on`, only if the agent can't be given an ID: which conversation a process has open, from something only that process can have (a lock or an open file), never from which file is newest;
    - `begin`, only if the agent can't be given an ID: have it make an empty conversation first and return the ID it gave it;
    - `saved`: whether the agent has saved that conversation, so a restart resumes instead of starting fresh;
    - `turns`: the conversation as text, for `switch-agent`. Only read the agent's files;
@@ -62,7 +63,7 @@ Everything about an agent is in one class in `bin/dev-session`, beside `Claude`,
 5. Add a stub to the tests' `STUBS` that takes the options you use as the real one does, and tests for start, resume after a stop and a reboot, a conversation that was never saved, `switch-agent` both ways, and `move`.
 6. Name it in the README, AGENTS.md and the usage text.
 
-If the agent can neither take a conversation ID at launch nor make an empty conversation and say its ID, say so in the issue first; resuming after a reboot depends on it.
+If the agent can't take a conversation ID at launch, can't make an empty conversation and say its ID, and there is no sure way to find the one it chose, say so in the issue first; resuming after a reboot depends on it.
 
 ## Pull requests
 

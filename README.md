@@ -9,7 +9,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17567/badge)](https://www.bestpractices.dev/projects/17567)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-blue.svg)
 
-`dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent, a Pi agent, an Antigravity agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
+`dev-session` is a small command-line tool built on [tmux](https://github.com/tmux/tmux). It gives each piece of work (a Claude Code agent, a Grok agent, a Pi agent, a Codex agent, an Antigravity agent or a plain shell) a named session. That session survives closed laptops, dropped SSH connections and reboots, and works the same on all your machines.
 
 ```bash
 dev-session api --claude                      # Claude working in ~/dev/api
@@ -67,7 +67,7 @@ The agent installs everything, asks which other machines to add, and only hands 
 | **Python 3.8+** | Runs `dev-session` | Installed by `setup.sh` if missing |
 | **Git** | Fetches and updates this repo; creates worktrees for `--wt` | Usually preinstalled |
 | **OpenSSH** | Reaches your other machines | Preinstalled on macOS and Linux |
-| **Claude Code**, **Grok**, **[Pi](https://github.com/earendil-works/pi)** and/or the **[Antigravity CLI](https://antigravity.google/docs/cli/reference)** (`agy`) *(optional)* | The agents you run | Install and sign in yourself, on each machine where you want them |
+| **Claude Code**, **Grok**, **[Pi](https://github.com/earendil-works/pi)**, **[Codex](https://github.com/openai/codex)** 0.156 or newer and/or the **[Antigravity CLI](https://antigravity.google/docs/cli/reference)** (`agy`) *(optional)* | The agents you run | Install and sign in yourself, on each machine where you want them |
 | **Homebrew** *(macOS, only if tmux is missing)* | Installs tmux | [brew.sh](https://brew.sh) |
 
 Supported: macOS, and Linux with systemd. Other Linux distributions work if you install tmux and Python yourself.
@@ -97,7 +97,7 @@ It lists what it will do and asks first. Then your tmux setup is as it was befor
 
 - Its lines are removed from `~/.tmux.conf`. Everything else in the file stays, also what you changed since.
 - The running tmux gets its own keys and settings back and loads your config again. Every session and agent keeps running, as ordinary tmux sessions.
-- The commands, the login hook and `/ds` (in Claude Code, Grok, Pi and Antigravity) are removed. A file of yours that setup replaced, such as your own `~/.local/bin/tmux-find`, is put back.
+- The commands, the login hook and `/ds` (in Claude Code, Grok, Pi, Codex and Antigravity) are removed. A file of yours that setup replaced, such as your own `~/.local/bin/tmux-find`, is put back.
 
 Your projects, worktrees and conversations are never touched. Session records, your machines and `local.tmux.conf` are kept, so installing again picks them up; `--purge` removes them too. The repository and programs such as tmux stay.
 
@@ -109,7 +109,7 @@ To remove it from another machine, run `dev-session uninstall --machine NAME` fi
 | --- | --- |
 | `dev-session` | Pick a session and attach |
 | `dev-session NAME` | Start a shell session, attach to it, or bring it back |
-| `dev-session NAME --claude` / `--grok` / `--pi` / `--agy` | The same, running Claude Code, Grok, Pi or Antigravity |
+| `dev-session NAME --claude` / `--grok` / `--pi` / `--codex` / `--agy` | The same, running Claude Code, Grok, Pi, Codex or Antigravity |
 | `dev-session NAME --folder DIR` | Start a new session in DIR: relative to the machine's project folder, or a full path. Without it, DIR is NAME. The folder is made if it doesn't exist |
 | `dev-session NAME --wt WT` | New session WT in a Git worktree (branch WT) beside NAME's folder |
 | `dev-session NAME --wt` | New session NAME in a Git worktree (branch NAME) of the project you are in. Add `--folder DIR` for another project |
@@ -259,7 +259,7 @@ Add the Cmd+Shift+V key from [iTerm2 setup](#iterm2-setup) (any other free key w
 
 In Claude Code on this Mac, Ctrl+V pastes an image without any setup.
 
-### From inside Claude Code, Grok, Pi or Antigravity
+### From inside Claude Code, Grok, Pi, Codex or Antigravity
 
 Ctrl+B `j` is the quickest way to switch, and works from any session. You can also ask the agent.
 
@@ -267,16 +267,20 @@ In an agent running in a dev-session tab, type `/dev-session` (or `/ds`):
 
 - **`/ds`** lists this machine's sessions to pick from. The last choice lets you type a command instead, e.g. `db` or `db --terminal`.
 - **`/ds api`** opens the session `api`. If there isn't one, it starts one in `~/dev/api`, with the same agent as the session you are in. From a session in a subfolder with its own name, such as `web` in `~/dev/shop/web`, the new one goes beside it: `~/dev/shop/api`. From a session in a Git worktree's own folder, it still goes in `~/dev/api`.
-- **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok`, `--pi`, `--agy` and `--folder DIR` work too.
+- **`/ds api --terminal`** starts a plain terminal instead. `--claude`, `--grok`, `--pi`, `--codex`, `--agy` and `--folder DIR` work too.
 - **`/ds web-test --wt`** starts the new session in a Git worktree of the project you are in.
 - **`/ds stop api`** closes a session; **`/ds rm api`** also forgets it.
 - **`/ds rename api shop`** renames a session on this machine. Its agent keeps running.
-- **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`, `pi` or `agy`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
+- **`/ds switch-agent grok`** hands the session you are in to Grok (or `claude`, `pi`, `codex` or `agy`), with a transcript of the conversation. That agent's conversation ends and the tab reopens with the other one.
 - **`/ds move api --to homeserver`** continues another session on that machine. It can't move the session you type it in.
 - **`/ds sessions`** shows every session on every machine.
 - **`/ds machine-list`** shows your machines.
 
 The agent starts or opens the session on the machine it runs on and switches your terminal to it. Outside tmux it can't switch, so it tells you to run `dev-session NAME`. `setup.sh` installs both commands in `~/.claude/skills/`, which Grok reads too, and for Pi as prompt templates in `~/.pi/agent/prompts/` if Pi is installed (if you install it later, run `dev-session upgrade`; in a Pi that is open, `/reload`). For Antigravity they are skills in `~/.gemini/antigravity-cli/skills/`, added in the same way (in an `agy` that is open, `/skills reload`). Its terminal sandbox, which its Auto mode turns on, keeps commands away from tmux, so there it asks you to let `dev-session` and `tmux` run outside it. One of the same name that you made yourself is left alone.
+
+**In Codex, type `$ds` instead of `/ds`** (and `$dev-session`): Codex has no slash commands of your own, only skills, which start with `$`. `setup.sh` adds them to `~/.codex/skills/` if Codex is installed (if you install it later, run `dev-session upgrade`). Codex runs commands in a sandbox that can't reach tmux, so it asks you to let `dev-session` and `tmux` run outside it.
+
+In a session Codex runs on its own (`--no-daemon`), not in the background server that Codex windows otherwise share: closing the session then really ends it, and its commands run in your tab. While it is open, other Codex windows can show that conversation but not continue it.
 
 ## After a reboot
 
@@ -285,7 +289,7 @@ When you log in, every session you hadn't closed is back in the footer, in its f
 - **Shells** are ready to use.
 - **Agents** wait for you. Their tab says `Claude was stopped by a reboot. To start it again run: dev-session NAME`. Run that and the agent continues its previous conversation in the same tab.
 
-This works because `dev-session` gives Claude, Grok and Pi a conversation ID when it first starts them. Antigravity takes no ID, so `dev-session` first lets it make an empty conversation (`agy acp`), which tells its ID, and then opens that one. This needs you to be signed in: run `agy` once in a terminal first. Only the session, its folder and its conversation come back, not scrollback or other running commands.
+This works because `dev-session` gives Claude, Grok and Pi a conversation ID when it first starts them. Codex chooses the ID itself, so `dev-session` looks up which conversation the session's own Codex process has open and records that, a moment after Codex has started (or after you have signed in). Antigravity takes no ID either, so `dev-session` first lets it make an empty conversation (`agy acp`), which tells its ID, and then opens that one. This needs you to be signed in: run `agy` once in a terminal first. Only the session, its folder and its conversation come back, not scrollback or other running commands.
 
 ## Multiple machines
 
@@ -339,7 +343,7 @@ Run it from the machine you added the others on. It works in any direction, also
 - **The old folder stays.** You can move the session back to it if you didn't change it in the meantime. What was in it is then kept in Git as `refs/dev-session/before-move/NAME`.
 - **The folder** is the same one inside that machine's project folder. Add `--folder DIR` for another.
 
-**The conversation:** Claude's own conversation is copied, so Claude continues it as it was. Grok gets a transcript instead, not its internal state: it continues in a new Grok conversation there, which starts by reading what was said and done so far (as with [switch-agent](#everyday-use)). Grok's own files are only read. Pi's conversation is copied in full too, but Pi ties a conversation to its folder: there it continues a copy made by Pi itself (`pi --fork`), with a new ID. Each move adds one, so after moving back, Pi's own `/resume` also lists the older one. Antigravity gets a transcript, as Grok does.
+**The conversation:** Claude's own conversation is copied, so Claude continues it as it was. Grok gets a transcript instead, not its internal state: it continues in a new Grok conversation there, which starts by reading what was said and done so far (as with [switch-agent](#everyday-use)). Grok's own files are only read. Pi's conversation is copied in full too, but Pi ties a conversation to its folder: there it continues a copy made by Pi itself (`pi --fork`), with a new ID. Each move adds one, so after moving back, Pi's own `/resume` also lists the older one. Codex and Antigravity get a transcript, as Grok does.
 
 **If a step fails,** what was done on the other machine is taken back and the session is started again where it was. Its files, branch and conversation are only read, never changed. If the connection is lost and `move` can't find out whether the session was started on the other machine, it doesn't start a second one; it tells you how to check and continue.
 
@@ -389,6 +393,7 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `~/.config/tmux-session-manager/keys.txt` | The Ctrl+B `?` cheat sheet |
 | `~/.claude/skills/dev-session/`, `~/.claude/skills/ds/` | The `/dev-session` and `/ds` commands for Claude Code and Grok |
 | `~/.pi/agent/prompts/dev-session.md`, `~/.pi/agent/prompts/ds.md` | The same for Pi, if it is installed |
+| `~/.codex/skills/dev-session/`, `~/.codex/skills/ds/` | The same for Codex, if it is installed |
 | `~/.gemini/antigravity-cli/skills/dev-session/`, `~/.gemini/antigravity-cli/skills/ds/` | The same for Antigravity, if it is installed |
 
 ## Troubleshooting
@@ -399,11 +404,13 @@ The project used to be called tmux-session-manager. The config, install and serv
 | `dev-session: command not found` | Add `~/.local/bin` to your PATH |
 | A machine shows `unreachable` | Check `ssh HOST` works, then run `machine add` again. If it only works at home, see [Tailscale](#reach-your-machines-from-anywhere-with-tailscale) |
 | `Executable not found: claude` | Install Claude Code on that machine and sign in |
-| `unrecognized arguments: --pi` (or `--agy`) from another machine | Its `dev-session` is older: `dev-session upgrade --machine all` |
+| `unrecognized arguments: --pi` (or `--codex`, `--agy`) from another machine | Its `dev-session` is older: `dev-session upgrade --machine all` |
+| `It may be waiting for you to sign in` for a Codex session | Open the session and answer what Codex asks. It has no conversation before that |
+| Codex says `This conversation is open in another app` | Close it there (the Codex app, another terminal), then press `r` |
 | `Antigravity is not signed in on` a machine | Run `agy` in a terminal there and sign in, then start the session again |
 | An old Grok session won't come back | `dev-session set-id NAME --id ID`, using the ID or title Grok shows |
 
-Rarely needed: `dev-session adopt NAME [--claude|--grok|--pi|--agy]` registers a tmux session started outside `dev-session`, and `--detach` starts a session without attaching (for scripts).
+Rarely needed: `dev-session adopt NAME [--claude|--grok|--pi|--codex|--agy]` registers a tmux session started outside `dev-session`, and `--detach` starts a session without attaching (for scripts).
 
 ## Development
 
@@ -424,7 +431,7 @@ python3 -m unittest discover -s tests -v
 
 The tests run against a throwaway home folder and tmux socket, never your real sessions. Agents, `ssh` and the init system are replaced by stubs.
 
-To support another coding agent, add a class for it beside `Claude`, `Grok`, `Pi` and `Agy` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds`, `switch-agent` and `move` come from that list. `move` hands it a transcript, as `switch-agent` does, unless its class copies its own conversation files the way `Claude` and `Pi` do (`copies_files`). [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent-codex-) has the steps.
+To support another coding agent, add a class for it beside `Claude`, `Grok`, `Pi`, `Codex` and `Agy` in `bin/dev-session` (how to start and resume it, where it saves conversations, and how to read one as turns), put it in `AGENTS`, and add its tests. Its `--NAME` option, `doctor`, `/ds`, `switch-agent` and `move` come from that list. `move` hands it a transcript, as `switch-agent` does, unless its class copies its own conversation files the way `Claude` and `Pi` do (`copies_files`). [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent-gemini-) has the steps.
 
 Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

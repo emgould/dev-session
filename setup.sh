@@ -36,6 +36,7 @@ if [ -z "$yes" ] && [ ! -e "$cfg/source" ] && [ ! -e "$cfg/tmux.conf" ]; then
  [ ! -d "$pi" ] || echo "  - add the same commands to $pi/prompts, for Pi"
  codex="${CODEX_HOME:-$HOME/.codex}"
  [ ! -d "$codex" ] || echo "  - add the same commands to $codex/skills, for Codex, where they are \$dev-session and \$ds"
+ [ ! -d "$HOME/.gemini/antigravity-cli" ] || echo "  - add the same commands to ~/.gemini/antigravity-cli/skills, for Antigravity"
  echo "  - keep its settings in ~/.config/tmux-session-manager"
  echo 'A file of yours that is in the way is kept. "dev-session uninstall" undoes all this and puts your files back.'
  if [ ! -t 0 ] || [ ! -t 1 ]; then

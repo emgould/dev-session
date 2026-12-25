@@ -10,7 +10,7 @@ These are behaviour/property tests: they assert state (sessions, records,
 files, logged arguments) and wait explicitly on conditions, never on fixed
 sleeps.
 """
-import fcntl, importlib.machinery, importlib.util, json, os, pathlib, pty, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, uuid
+import contextlib, fcntl, importlib.machinery, importlib.util, json, os, pathlib, pty, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, unittest, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / 'bin' / 'dev-session'
@@ -181,12 +181,64 @@ with open(logs + '/codex-ready', 'a') as f: f.write(cid + '\n')
 if there('codex-runs'): os.rename(logs + '/codex-runs', logs + '/codex-ran'); subprocess.run(['sh', logs + '/codex-ran'])
 while True: signal.pause()
 '''
+
+# Like the real agy for what dev-session uses: the options, agy acp, which makes an empty conversation with an ID agy chooses,
+# the database it keeps of one, the lock it holds on the one it has open, and the log it writes of what was said. Asked for a conversation it doesn't have, it only warns.
+# In the logs folder: agy-signed-out, agy-acp-hangs-up, agy-fails, agy-last-words (it writes a last line when it is closed).
+AGY = '#!' + sys.executable + r'''
+import fcntl, json, os, signal, sqlite3, sys, time, uuid
+args, logs, home = sys.argv[1:], os.environ['STUB_LOG'], os.environ['HOME'] + '/.gemini/antigravity-cli'
+def there(name): return os.path.exists(logs + '/' + name)
+def db(cid): return '%s/conversations/%s.db' % (home, cid)
+def make(cid):
+    os.makedirs(home + '/conversations', exist_ok=True)
+    with sqlite3.connect(db(cid)) as c: c.execute('create table steps (idx integer)')
+if args == ['acp']:
+    ready = False
+    for line in sys.stdin:
+        d = json.loads(line)
+        def answer(**kw): print(json.dumps(dict(jsonrpc='2.0', id=d['id'], **kw)), flush=True)
+        if there('agy-acp-hangs-up'): break
+        if d['method'] == 'initialize': ready = d['params']['protocolVersion'] == 1; answer(result={})
+        elif d['method'] != 'session/new' or not ready: answer(error=dict(code=-32601, message='no'))
+        elif there('agy-signed-out') or os.path.exists(os.environ['HOME'] + '/agy-signed-out'): answer(error=dict(code=-32000, message='Authentication required'))
+        else:
+            assert os.path.isabs(d['params']['cwd']) and d['params']['mcpServers'] == []
+            print(json.dumps(dict(jsonrpc='2.0', method='session/update', params={})), flush=True)
+            new = str(uuid.uuid4()); make(new); answer(result=dict(sessionId=new))
+            with open(logs + '/agy-made', 'a') as f: f.write('%s %s\n' % (new, d['params']['cwd']))
+    sys.exit(0)
+with open(logs + '/agy.log', 'a') as f: f.write(''.join(x + '\n' for x in [*args, '--END--']))
+if there('agy-fails') or os.path.exists(os.environ['HOME'] + '/agy-broken'): sys.exit('agy is broken')
+cid = said = None
+while args:
+    a = args.pop(0)
+    if a == '--conversation': cid = args.pop(0)
+    elif a.startswith('--prompt-interactive='): said = a.split('=', 1)[1]
+    else: sys.exit('unknown flag ' + a)
+if not cid or not os.path.exists(db(cid)): print('warning: conversation "%s" not found' % cid); cid = str(uuid.uuid4()); make(cid)
+os.makedirs(home + '/presence', exist_ok=True); lock = open('%s/presence/%s.lock' % (home, cid), 'w')
+try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError: open(logs + '/agy-already-open', 'w').close()
+def save(**kw):
+    d = '%s/brain/%s/.system_generated/logs' % (home, cid); os.makedirs(d, exist_ok=True)
+    with open(d + '/transcript_full.jsonl', 'a+') as f:
+        f.seek(0); f.write(json.dumps(dict(step_index=len(f.readlines()), status='DONE', **kw)) + '\n')
+if said: save(source='USER_EXPLICIT', type='USER_INPUT', content='<USER_REQUEST>\n%s\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe time.\n</ADDITIONAL_METADATA>' % said)
+def close(*_):
+    if there('agy-last-words'): time.sleep(0.5); save(source='MODEL', type='PLANNER_RESPONSE', content='Last words.')
+    sys.exit(129)
+signal.signal(signal.SIGHUP, close)
+with open(logs + '/agy-ready', 'a') as f: f.write(cid + '\n')
+while True: signal.pause()
+'''
 STUBS = {
     'claude': LOG + AGENT,                       # agents stay alive like the real thing
     # grok export ID: Markdown from grok-export-ID.md, as the real one prints it
     'grok': LOG + '[ "$1" = export ] && { cat "$STUB_LOG/grok-export-$2.md" 2>/dev/null; exit; }\n' + AGENT,
     'pi': PI,
     'codex': CODEX,
+    'agy': AGY,
     'ssh': SSH,
     'sudo': LOG + 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n',
     'ssh-keygen': LOG + 'while [ "$1" != -f ]; do shift; done; touch "$2" "$2.pub"\n',
@@ -788,7 +840,7 @@ class UsageErrors(Env):
         r = self.ds('api', 'extra', ok=False)                  # nothing specific to show: the commands
         self.assertIn('Usage:', r.stderr)
         self.assertIn('  dev-session machine list', r.stderr)
-        self.assertIn('Choose one: --claude, --grok, --pi, --codex or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
+        self.assertIn('Choose one: --claude, --grok, --pi, --codex, --agy or --terminal', self.ds('api', '--claude', '--grok', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
 
     def test_errors_with_examples_skip_the_command_list(self):
@@ -799,7 +851,7 @@ class UsageErrors(Env):
     def test_mistyped_command_does_not_start_a_session(self):
         r = self.ds('lst', '--detach', ok=False)
         self.assertIn('Did you mean: dev-session list', r.stderr)
-        self.assertIn('add --claude, --grok, --pi, --codex, --terminal or --folder', r.stderr)
+        self.assertIn('add --claude, --grok, --pi, --codex, --agy, --terminal or --folder', r.stderr)
         self.assertIn('Did you mean: dev-session stop api?', self.ds('stpo', 'api', ok=False).stderr)
         self.assertIn('options start with --', self.ds('api', 'extra', ok=False).stderr)
         self.assertEqual(self.sessions(), set())
@@ -1585,7 +1637,7 @@ class SwitchAgent(Env):
     def test_refusals_change_nothing(self):
         self.start_claude(); self.ds('plain', '--detach')
         before = (self.sessions(), self.record('work'), self.record('plain'))
-        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok, pi, codex. Did you mean grok?'),
+        for args, text in ((('gork', 'work'), 'Unknown agent gork. dev-session knows: claude, grok, pi, codex, agy. Did you mean grok?'),
                            (('claude', 'work'), 'work already runs Claude Code'),
                            (('grok', 'plain'), 'plain is a plain terminal'),
                            (('grok', 'nope'), 'No session'),
@@ -2094,6 +2146,16 @@ class MoveCode(Move):
         out = self.ds('move', 'x', '--to', 'box', '--yes').stdout
         self.assertIn('code x at', out); self.assertIn('Codex gets a transcript', out)
         there = self.rhome / 'dev/shop-wt-x'; Codex.cid(self, 'x', self.rhome / '.local/share/dev-session')
+        self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); (there / 'README').write_text('changed there\n')
+        self.ds('move', 'x', '--to', 'local', '--yes')                             # into the worktree it left
+        self.assertEqual(self.record('x')['cwd'], str(w)); self.assertEqual((w / 'README').read_text(), 'changed there\n')
+
+    def test_agy_session_moves_with_its_code_and_back(self):
+        self.ds('x', '--agy', '--wt', '--folder', 'shop', '--detach'); w = self.dev / 'shop-wt-x'; self.wait_log('agy', 1)
+        cid = self.record('x')['conversation_id']; agy_write(self.home, cid, *agy_talk('PELICAN.')); (w / 'README').write_text('uncommitted\n')
+        out = self.ds('move', 'x', '--to', 'box', '--yes').stdout
+        self.assertIn('code x at', out); self.assertIn('Antigravity gets a transcript', out)
+        there = self.rhome / 'dev/shop-wt-x'; self.assertEqual(self.rec('box', 'x')['cwd'], str(there))
         self.assertEqual((there / 'README').read_text(), 'uncommitted\n'); (there / 'README').write_text('changed there\n')
         self.ds('move', 'x', '--to', 'local', '--yes')                             # into the worktree it left
         self.assertEqual(self.record('x')['cwd'], str(w)); self.assertEqual((w / 'README').read_text(), 'changed there\n')
@@ -2668,6 +2730,202 @@ class CodexMove(Move):
         r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False)
         self.assertIn('Codex stopped right after it was started', r.stderr); self.assert_not_moved(cid, r)
         self.assertEqual(self.log('codex')[-1], resumed(cid))
+def agy_log(home, cid): return home / '.gemini/antigravity-cli/brain' / cid / '.system_generated/logs/transcript_full.jsonl'
+
+def agy_write(home, cid, *steps):
+    """What was said in a conversation, as agy logs it. A step without a step_index gets the next one."""
+    f = agy_log(home, cid); f.parent.mkdir(parents=True, exist_ok=True)
+    old = f.read_text().splitlines() if f.exists() else []
+    f.write_text(''.join(x + '\n' for x in old) + ''.join(json.dumps(dict(dict(step_index=len(old) + i, status='DONE'), **d)) + '\n' for i, d in enumerate(steps)))
+    return f
+
+def agy_user(text, **kw):
+    return dict(source='USER_EXPLICIT', type='USER_INPUT', content='<USER_REQUEST>\n%s\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nSECRET TIME\n</ADDITIONAL_METADATA>' % text, **kw)
+def agy_says(text, *calls, **kw):
+    return dict(source='MODEL', type='PLANNER_RESPONSE', content=text, **(dict(tool_calls=[dict(name=n, args=a) for n, a in calls]) if calls else {}), **kw)
+def agy_result(text, **kw):
+    return dict(source='MODEL', type='GENERIC', content='Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n' + text, **kw)
+def agy_ran(text, code=0, **kw): return agy_result('Command exited with code %d.\n\nCommand output:\n%s' % (code, text), **kw)
+def agy_run(command): return 'run_command', dict(CommandLine=command, toolSummary='A summary', WaitMsBeforeAsync=5000)
+
+def agy_talk(word):
+    return agy_user('Remember %s' % word), dict(source='SYSTEM', type='SYSTEM_MESSAGE', content='SECRET SYSTEM'), agy_says('', agy_run('echo hi')), agy_ran('hi\r\nmore'), agy_says('Noted %s' % word)
+
+def continued(cid): return ['--conversation', cid]
+
+
+class Agy(Env):
+    """Antigravity as an agent. It makes the conversation before it starts, and dev-session records the ID it gives."""
+    def made(self):
+        """[ID, folder] of each conversation agy made when asked."""
+        f = self.logs / 'agy-made'
+        return [x.split(' ', 1) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def restart(self):
+        count = len(self.log('agy')); self.ds('stop', 'a', '--yes'); self.ds('a', '--detach')
+        return self.wait_log('agy', count + 1)[-1]
+
+    def turns(self, cid):
+        code = ('import importlib.machinery as m, importlib.util as u, json, sys; l = m.SourceFileLoader("ds", sys.argv[1]);'
+                's = u.module_from_spec(u.spec_from_loader("ds", l)); l.exec_module(s); print(json.dumps(s.AGENTS["agy"].turns(sys.argv[2])))')
+        return json.loads(subprocess.run([sys.executable, '-B', '-c', code, str(BIN), cid], env=self.env, check=True, capture_output=True, text=True).stdout)
+
+    def test_start_stop_and_resume(self):
+        self.ds('a', '--agy', '--folder', 'my project', '--detach'); self.wait_log('agy', 1)
+        (cid, folder), = self.made(); self.assertEqual((self.record('a')['conversation_id'], folder), (cid, str(self.dev / 'my project')))
+        self.assertEqual(self.log('agy'), [continued(cid)])
+        self.assertEqual(self.restart(), continued(cid))                                # never used, but agy has it
+        f = agy_write(self.home, cid, *agy_talk('PELICAN.')); before = f.read_bytes()
+        self.assertEqual(self.restart(), continued(cid))
+        self.assertEqual((f.read_bytes(), self.record('a')['conversation_id'], len(self.made())), (before, cid, 1))
+
+    def test_opened_again_while_the_old_one_is_closing(self):
+        self.ds('a', '--agy', '--detach'); wait_for((self.logs / 'agy-ready').exists, what='agy'); (self.logs / 'agy-last-words').touch()
+        self.restart(); wait_for(lambda: len((self.logs / 'agy-ready').read_text().split()) == 2, what='agy again')
+        self.assertFalse((self.logs / 'agy-already-open').exists())
+        (self.logs / 'agy-last-words').unlink()                                         # or it writes while the test is cleaned up
+
+    def test_several_in_the_same_folder_at_once(self):
+        names = ['a%d' % i for i in range(4)]
+        ps = [subprocess.Popen([sys.executable, str(BIN), n, '--agy', '--folder', 'same', '--detach'], env=self.env, cwd=self.home,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names]
+        self.assertEqual([p.wait() for p in ps], [0] * 4)
+        ids = {n: self.record(n)['conversation_id'] for n in names}
+        self.assertEqual(len(set(ids.values())), 4); self.assertEqual(sorted(x for x, _ in self.made()), sorted(ids.values()))
+        self.assertEqual(sorted(self.wait_log('agy', 4)), sorted(map(continued, ids.values())))
+
+    def test_restored_after_a_reboot(self):
+        self.ds('a', '--agy', '--detach'); self.wait_log('agy', 1); cid = self.record('a')['conversation_id']
+        self.kill_server(); self.ds('restore')
+        wait_for(lambda: 'Agy was stopped by a reboot' in self.tmux('capture-pane', '-p', '-t', '=a:').stdout, what='placeholder')
+        self.assertEqual(len(self.log('agy')), 1)
+        self.ds('a', '--detach'); self.assertEqual(self.wait_log('agy', 2)[-1], continued(cid))
+
+    def test_deleted_conversation_starts_a_new_one(self):
+        self.ds('a', '--agy', '--detach'); self.wait_log('agy', 1); cid = self.record('a')['conversation_id']
+        (self.home / '.gemini/antigravity-cli/conversations' / (cid + '.db')).unlink()
+        argv = self.restart(); new = self.record('a')['conversation_id']
+        self.assertNotEqual(new, cid); self.assertEqual(argv, continued(new)); self.assertEqual(self.made()[-1][0], new)
+
+    def test_not_signed_in_or_no_answer(self):
+        for fault, text in (('agy-signed-out', 'Antigravity is not signed in on'), ('agy-acp-hangs-up', 'agy could not start a conversation')):
+            (self.logs / fault).touch(); self.assertIn(text, self.ds('a', '--agy', '--detach', ok=False).stderr); (self.logs / fault).unlink()
+            self.assertFalse((self.data / 'a.json').exists()); self.assertEqual((self.sessions(), self.log('agy')), (set(), []))
+        self.ds('a', '--agy', '--detach'); self.assertEqual(self.wait_log('agy', 1), [continued(self.record('a')['conversation_id'])])
+
+    def test_adopt_and_set_id(self):
+        self.ds('a', '--agy', '--detach'); self.wait_log('agy', 1); cid = self.record('a')['conversation_id']; self.ds('rm', 'a', '--yes')
+        self.tmux('new-session', '-d', '-s', 'old', '-c', str(self.dev)); self.ds('adopt', 'old', '--agy'); self.ds('stop', 'old', '--yes')
+        self.assertIn('No Antigravity conversation ID recorded for old', self.ds('old', '--detach', ok=False).stderr)
+        self.ds('set-id', 'old', '--id', cid[:8]); self.assertIn('It needs the full ID', self.ds('old', '--detach', ok=False).stderr)
+        self.ds('set-id', 'old', '--id', cid); self.ds('old', '--detach'); self.assertEqual(self.wait_log('agy', 2)[-1], continued(cid))
+
+    def test_doctor(self):
+        self.assertRegex(self.ds('doctor').stdout, r'(?m)^agy +%s$' % re.escape(str(self.tmp / 'stubs/agy')))
+
+    def test_turns(self):
+        self.assertIsNone(self.turns(str(uuid.uuid4())))
+        self.ds('a', '--agy', '--detach'); self.wait_log('agy', 1); cid = self.record('a')['conversation_id']
+        self.assertEqual(self.turns(cid), [])                                           # nothing said yet
+        f = agy_write(self.home, cid, agy_user('First.'), *agy_talk('PELICAN.')[1:],    # steps 0 to 4
+                      agy_user('Wrong.'), agy_says('Wrong answer.'), agy_user('/ds list', step_index=5),          # after /rewind
+                      agy_says('Looking.', agy_run('ls nofile'), ('write_file', {}), ('read_file', dict(Path='/a.txt')), agy_run('false'), step_index=6),
+                      agy_result('Error invalid tool call', step_index=8, status='INVALID', error='invalid arguments:\n- no path'),
+                      agy_ran('No such file\r\n', 1, step_index=7), agy_result('The text.', step_index=9), agy_ran('', 3, step_index=10),
+                      dict(step_index=11, source='SYSTEM', type='CHECKPOINT', content='SECRET SUMMARY'), agy_says('Done.', step_index=12))
+        with f.open('a') as x: x.write('{"step_index": 13, "sou')                       # a line it is still writing
+        before = f.read_bytes()
+        self.assertEqual(self.turns(cid), [
+            dict(role='user', text='First.'), dict(role='tools', text='run_command: echo hi → hi'), dict(role='assistant', text='Noted PELICAN.'),
+            dict(role='user', text='/ds list'), dict(role='assistant', text='Looking.'),
+            dict(role='tools', text='run_command: ls nofile → error: No such file\nwrite_file → error: invalid arguments:\nread_file: /a.txt → The text.\n'
+                                    'run_command: false → error: Command exited with code 3.'),
+            dict(role='assistant', text='Done.')])
+        self.assertEqual(f.read_bytes(), before)
+        f.unlink()                                                                      # something was said, but its log is gone
+        with contextlib.closing(sqlite3.connect(str(self.home / '.gemini/antigravity-cli/conversations' / (cid + '.db')))) as c: c.execute('insert into steps values (0)'); c.commit()
+        self.assertIsNone(self.turns(cid))
+
+
+class AgySwitch(SwitchAgent):
+    """switch-agent with Antigravity, in every direction."""
+    for _t in [t for t in dir(SwitchAgent) if t.startswith('test_')]: locals()[_t] = None      # those don't run again here
+    del _t
+    switched = PiSwitch.switched
+
+    def prompt(self, argv, cid):
+        """The first message, of an agy that continues cid."""
+        self.assertEqual(argv[:2], continued(cid)); self.assertEqual(len(argv), 3); self.assertTrue(argv[2].startswith('--prompt-interactive='), argv)
+        return [argv[2].split('=', 1)[1]]
+
+    def test_claude_to_agy_and_back_and_again(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'))
+        argv = self.switched('agy', 1); gid = self.record('work')['conversation_id']
+        text = self.handoff(self.prompt(argv, gid)); self.assertIn('from Claude Code to Antigravity', text); self.assertIn('Remember PELICAN.', text)
+        f = agy_log(self.home, gid); wait_for(f.exists, what='the first message saved')
+        agy_write(self.home, gid, agy_says('Summary.'), agy_user('Now OTTER.'), agy_says('', agy_run('cat notes.txt')), agy_ran('ok')); before = f.read_bytes()
+        argv = self.switched('claude', 2); self.assertEqual(argv[:2], ['--resume', cid])
+        text = self.handoff(argv); self.assertIn('Now OTTER.', text); self.assertIn('- run_command: cat notes.txt → ok', text)
+        for old in ('Remember PELICAN.', 'taking over', 'SECRET'): self.assertNotIn(old, text)
+        self.assertEqual(f.read_bytes(), before)                            # only read
+        self.claude_said(cid, ('user', 'Remember PELICAN.'), ('assistant', 'Noted.'), ('user', '%s back' % self.HANDOFF), ('assistant', 'And HERON.'))
+        text = self.handoff(self.prompt(self.switched('agy', 2), gid))      # its own conversation
+        self.assertIn('And HERON.', text); self.assertNotIn('OTTER', text); self.assertEqual(self.record('work')['conversation_id'], gid)
+
+    def test_grok_to_agy_and_back(self):
+        self.ds('work', '--grok', '--detach'); self.wait_log('grok', 1); old = self.record('work')['conversation_id']
+        self.grok_said(old, '## User\n\nRemember KITE.\n')
+        argv = self.switched('agy', 1); gid = self.record('work')['conversation_id']; self.assertIn('Remember KITE.', self.handoff(self.prompt(argv, gid)))
+        wait_for(agy_log(self.home, gid).exists, what='the first message saved'); agy_write(self.home, gid, agy_says('Saw KITE, and a WREN.'))
+        argv = self.switched('grok', 2); self.assertEqual(argv[:2], ['--resume', old]); self.assertIn('a WREN.', self.handoff(argv))
+
+    def test_waits_for_the_last_lines(self):
+        self.ds('work', '--agy', '--detach'); agy_write(self.home, self.record('work')['conversation_id'], agy_user('Remember KITE.'))
+        wait_for((self.logs / 'agy-ready').exists, what='agy'); (self.logs / 'agy-last-words').touch()
+        self.assertIn('Last words.', self.handoff(self.switched('claude', 1)))
+
+    def test_agy_that_does_not_start_puts_the_old_one_back(self):
+        cid = self.start_claude(); self.claude_said(cid, ('user', 'x')); before = self.record('work')
+        self.env['DEV_SESSION_HANDOFF_SECONDS'] = '30'                       # it ends as soon as the agent stops; a busy computer needs longer
+        for i, (fault, text) in enumerate((('agy-fails', 'Antigravity stopped as soon as it started'), ('agy-signed-out', 'Antigravity is not signed in on'))):
+            (self.logs / fault).touch(); self.assertIn(text, self.ds('switch-agent', 'agy', 'work', ok=False).stderr); (self.logs / fault).unlink()
+            self.assertEqual(self.wait_log('claude', i + 2)[-1], ['--resume', cid]); self.assertEqual(self.record('work'), before)
+
+
+class AgyMove(Move):
+    """move of an Antigravity session: a new conversation there, with a transcript."""
+    for _t in [t for t in dir(Move) if t.startswith('test_')]: locals()[_t] = None             # those don't run again here
+    del _t
+
+    def begin(self, save=True):
+        for k in self.homes: (self.homes[k][2] / 'api').mkdir()
+        self.ds('api', '--agy', '--folder', 'api', '--detach'); self.wait_log('agy', 1); cid = self.rec('local')['conversation_id']
+        if save: agy_write(self.home, cid, *agy_talk('PELICAN.'))
+        return cid
+
+    def test_there_and_back(self):
+        cid = self.begin(); first = agy_log(self.home, cid); before = first.read_bytes()
+        out = self.ds('move', 'api', '--to', 'box', ok=False).stdout; self.assertIn('Antigravity gets a transcript of the conversation', out)
+        self.ds('move', 'api', '--to', 'box', '--yes'); new = self.rec('box')['conversation_id']
+        self.assertNotEqual(new, cid); self.assertEqual((self.live('box'), self.live('local'), self.rec('local')), ({'api'}, set(), None))
+        argv = self.wait_log('agy', 2)[-1]; self.assertEqual(argv[:2], continued(new))
+        text = pathlib.Path(re.search(r'The conversation so far is in (\S+)\. Read', argv[-1])[1]).read_text()
+        self.assertIn('Remember PELICAN.', text); self.assertIn('- run_command: echo hi → hi', text); self.assertNotIn('SECRET', text)
+        wait_for(agy_log(self.rhome, new).exists, what='the first message saved'); agy_write(self.rhome, new, agy_says('And OTTER.'))
+        self.ds('move', 'api', '--to', 'local', '--yes'); back = self.rec('local')['conversation_id']; self.assertEqual(len({cid, new, back}), 3)
+        text = pathlib.Path(re.search(r'is in (\S+)\. Read', self.wait_log('agy', 3)[-1][-1])[1]).read_text()
+        self.assertIn('And OTTER.', text); self.assertEqual(first.read_bytes(), before)
+
+    def test_never_used_conversation_starts_fresh_there(self):
+        self.begin(save=False); self.ds('move', 'api', '--to', 'box', '--yes')
+        self.assertEqual(self.wait_log('agy', 2)[-1], continued(self.rec('box')['conversation_id']))
+
+    def test_goes_back_when_agy_does_not_work_there(self):
+        cid = self.begin(); count = 1
+        for fault, text in (('agy-broken', 'Antigravity stopped right after it was started'), ('agy-signed-out', 'Antigravity is not signed in on')):
+            (self.rhome / fault).touch(); r = self.ds('move', 'api', '--to', 'box', '--yes', ok=False); (self.rhome / fault).unlink()
+            self.assertIn(text, r.stderr); self.assert_not_moved(cid, r)
+            count += 2 if fault == 'agy-broken' else 1; self.assertEqual(self.wait_log('agy', count)[-1], continued(cid))
 
 
 class InstallUpgrade(Env):
@@ -2737,6 +2995,19 @@ class InstallUpgrade(Env):
         shutil.rmtree(skills / 'ds'); (skills / 'ds').mkdir(); (skills / 'ds/SKILL.md').write_text('mine\n')      # someone else's is left alone
         self.assertIn('Skipped /ds: %s' % (skills / 'ds/SKILL.md'), self.sh('bash', str(work / 'setup.sh')))
         self.assertEqual((skills / 'ds/SKILL.md').read_text(), 'mine\n'); self.assertFalse((skills / 'ds/agents').exists())
+    def test_setup_installs_agy_skills(self):
+        _, work = self.checkout()
+        skills = self.home / '.gemini/antigravity-cli/skills'
+        self.sh('bash', str(work / 'setup.sh'), '--yes')
+        self.assertFalse((self.home / '.gemini').exists())              # no agy: nothing for it
+        skills.parent.mkdir(parents=True)                               # installed later: the next upgrade adds them
+        for _ in range(2): self.sh('bash', str(work / 'setup.sh'))
+        src = (work / 'skills/dev-session/SKILL.md').read_text()
+        self.assertEqual(sorted(str(p.relative_to(skills)) for p in skills.rglob('*') if p.is_file()), ['dev-session/SKILL.md', 'ds/SKILL.md'])
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), src.replace('name: dev-session\n', 'name: ds\n', 1))
+        (skills / 'ds/SKILL.md').write_text('mine\n')                   # someone else's /ds is left alone
+        self.assertIn('Skipped /ds: %s' % (skills / 'ds/SKILL.md'), self.sh('bash', str(work / 'setup.sh')))
+        self.assertEqual((skills / 'ds/SKILL.md').read_text(), 'mine\n')
 
     def test_setup_rejects_options(self):
         _, work = self.checkout()
@@ -3008,6 +3279,21 @@ set-hook -ga after-new-window 'display-message "new #{window_id}"'
         self.tmux('kill-session', '-t', '=p')
         self.assert_same(self.server(), server)
         self.assert_same({k: v for k, v in self.files().items() if not k.startswith('.local')}, files)
+
+    def test_with_agy(self):
+        # An agy folder with a skill of the user's own, and a running Antigravity session, which uninstall leaves alone.
+        skills = self.home / '.gemini/antigravity-cli/skills'
+        (skills / 'review').mkdir(parents=True); (skills / 'review/SKILL.md').write_text('mine\n')
+        self.conf.write_text(self.CONF); self.start_server(); files, server = self.files(), self.server()
+        self.assertIn('add the same commands to ~/.gemini/antigravity-cli/skills, for Antigravity', self.setup_sh(self.checkout_once(), ok=False).stdout)
+        self.first_install(); self.assertEqual({p.name for p in skills.iterdir()}, {'review', 'dev-session', 'ds'})
+        self.ds('x', '--agy', '--folder', str(self.dev), '--detach', exe=self.exe); self.wait_log('agy', 1)
+        pane = ('list-panes', '-t', 'x:', '-F', '#{pane_pid} #{pane_dead}'); pid = self.tmux(*pane).stdout
+        out = self.uninstall(); self.assertIn('~/.gemini/antigravity-cli/skills/ds/SKILL.md', out); self.assertIn('~/.gemini/antigravity-cli/skills/dev-session/SKILL.md', out)
+        self.assertEqual(self.tmux(*pane).stdout, pid); os.kill(int(pid.split()[0]), 0)       # the agent itself, still running
+        self.tmux('kill-session', '-t', '=x')
+        self.assert_same(self.server(), server)
+        self.assert_same({k: v for k, v in self.files().items() if not k.startswith(('.local', '.gemini/antigravity-cli/conversations', '.gemini/antigravity-cli/presence'))}, files)
 
     def test_pi_installed_moved_and_removed_after_the_install(self):
         agent, moved = self.home / '.pi/agent', self.tmp / 'other pi'                         # moved: outside the home folder

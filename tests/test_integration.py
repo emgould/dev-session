@@ -609,9 +609,9 @@ class Listing(Env):
 
     def test_help_hides_plumbing(self):
         out = self.ds('--help').stdout
-        for word in ('machine add', 'upgrade', 'move NAME --to M', '--claude', '--folder', '--wt', '--set-root'):
+        for word in ('machine add', 'upgrade', 'move NAME --to M', '--claude', '--folder', '--wt', '--set-root', 'dev-session restore '):
             self.assertIn(word, out)
-        for word in ('--detach', '--cwd', '--json', 'adopt', 'set-id', 'restore', '_move', '--project', '--main'):
+        for word in ('--detach', '--cwd', '--json', 'adopt', 'set-id', '_move', '--project', '--main'):
             self.assertNotIn(word, out)
 
 
@@ -980,6 +980,33 @@ class Restore(Env):
         self.ds('live', '--detach')
         self.assertIn('nothing to restore', self.ds('restore').stdout)
         self.assertEqual(self.sessions(), {'live'})
+
+    def test_login_hook_does_not_reopen_a_closed_session(self):
+        """Every install runs the hook while tmux runs, without a terminal."""
+        self.ds('live', '--detach'); self.ds('gone', '--detach'); self.ds('stop', 'gone', '--yes')
+        self.assertIn('nothing to restore', self.ds('restore').stdout); self.assertEqual(self.sessions(), {'live'})
+
+    def test_reopens_the_session_closed_last_then_the_one_before(self):
+        self.ds('live', '--detach')
+        for n in ('first', 'second', 'third'): self.ds(n, '--claude', '--detach')
+        cid = self.record('second')['conversation_id']
+        for n in ('first', 'third', 'second'): self.ds('stop', n, '--yes')
+        r = self.ds('restore', '--detach')
+        self.assertIn('Session second running', r.stdout); self.assertIn('closed last', r.stdout)
+        self.assertEqual(self.sessions(), {'live', 'second'})
+        self.assertEqual(self.wait_log('claude', 4)[-1], ['--resume', cid])      # its own conversation
+        self.assertIn('Session third running', self.ds('restore', '--detach').stdout)
+        self.assertIn('Session first running', self.ds('restore', '--detach').stdout)
+        r = self.ds('restore', '--detach', ok=False)
+        self.assertIn('No closed session', r.stderr); self.assertEqual(self.sessions(), {'live', 'first', 'second', 'third'})
+
+    def test_reopens_a_session_stopped_before_it_kept_the_time(self):
+        self.ds('live', '--detach')
+        for n in ('older', 'newer'):
+            self.ds(n, '--detach'); self.ds('stop', n, '--yes')
+            p = self.home / '.local/share/dev-session' / (n + '.json'); v = json.loads(p.read_text()); del v['stopped_at']; p.write_text(json.dumps(v))
+        old = self.home / '.local/share/dev-session/older.json'; os.utime(old, (1, 1))
+        self.assertIn('Session newer running', self.ds('restore', '--detach').stdout)
 
 
 class Machines(Env):

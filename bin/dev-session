@@ -10,6 +10,7 @@
                                    project you are in, or of DIR
   dev-session list                 every session on every machine, stopped ones last
   dev-session stop NAME [--yes]    close a session (same as Ctrl+B Shift+X); NAME continues it later
+  dev-session restore              reopen the session that was closed last; again for the one before
   dev-session rm NAME [--yes]      close a session and forget it; NAME starts fresh later.
                                    Its folder goes only if it is empty and dev-session made it
   dev-session rename OLD NEW       give a session a new name; a running agent keeps running.
@@ -867,7 +868,7 @@ def stop(n, yes):
     if not yes and input('Stop %s? [y/N] ' % n).lower() != 'y':
         return
     v = load(n)
-    if v: v['enabled'] = False; save(n, v)
+    if v: v['enabled'] = False; v['stopped_at'] = time.time(); save(n, v)
     if exists(n): run('tmux', 'kill-session', '-t', '=' + n)
     arrange_tabs()
 
@@ -1115,6 +1116,20 @@ def remove_made_folder(cwd, v):
         os.rmdir(cwd)                                 # never more than an empty folder
     except OSError as e: return '%s: it could not be removed (%s).' % (kept, e.strerror)
     return 'Also removed its empty folder %s.' % cwd
+
+def last_stopped():
+    """The session that was stopped last, or None. Records from before stopped_at: when the record was saved."""
+    live = set(tmux_out('list-sessions', '-F', '#{session_name}').split())
+    when = {n: v.get('stopped_at') or record(n).stat().st_mtime
+            for n, v in records().items() if not v.get('enabled') and n not in live and record(n).exists()}
+    return max(when, key=when.get) if when else None
+
+def reopen(detach):
+    """dev-session restore while tmux runs: open the session closed last, as dev-session NAME does."""
+    n = last_stopped()
+    if not n: raise SystemExit('No closed session to reopen. dev-session list shows every session.')
+    print('Reopening %s, the session closed last.' % n, flush=True)
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), n, '--machine', 'local', *(['--detach'] if detach else [])])
 
 def restore():
     """Boot/login hook: rebuild registered sessions as tabs. Agents are never
@@ -3517,6 +3532,9 @@ def main():
     if cmd == 'uninstall':
         uninstall(a.yes, a.purge); return
     if cmd == 'restore':
+        if args: p.error('restore takes nothing after it: dev-session restore')
+        # The login hook runs it too, also at every install, with tmux running and without a terminal: then it does nothing.
+        if tmux_ok('list-sessions') and (a.detach or interactive()): reopen(a.detach)
         with Lock(): restore()
         return
     if cmd == 'stop':

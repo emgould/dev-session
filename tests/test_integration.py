@@ -989,7 +989,7 @@ class Restore(Env):
     def test_reopens_the_session_closed_last_then_the_one_before(self):
         self.ds('live', '--detach')
         for n in ('first', 'second', 'third'): self.ds(n, '--claude', '--detach')
-        cid = self.record('second')['conversation_id']
+        cid = self.record('second')['conversation_id']; self.wait_log('claude', 3); self.transcript(cid)
         for n in ('first', 'third', 'second'): self.ds('stop', n, '--yes')
         r = self.ds('restore', '--detach')
         self.assertIn('Session second running', r.stdout); self.assertIn('closed last', r.stdout)
